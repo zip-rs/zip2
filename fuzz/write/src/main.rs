@@ -938,8 +938,14 @@ impl FuzzTestCase<'_, '_> {
             }
         }
         stream.seek(SeekFrom::Start(junk_len as u64))?;
-        let mut iterable = ZipIterable::try_new(stream, Config::default())?
-            .enforce_header_consistency(!comment_contains_signature);
+        // Reading back an archive whose comment contains an EOCD / EOCD64 signature may
+        // legitimately fail (GHSA-wjr6-mhvj-cjvm: readers must not fall back past a trailing
+        // abutting EOCD candidate), matching `ZipArchive::new` and `merge_archive` above.
+        let mut iterable = match ZipIterable::try_new(stream, Config::default()) {
+            Ok(iterable) => iterable.enforce_header_consistency(!comment_contains_signature),
+            Err(_) if comment_contains_signature => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let mut iterable_with_files = iterable
             .files_with_cloned_reader(ZipReadOptions::default().enforce_header_consistency(true))?;
         // https://github.com/zip-rs/zip2/issues/1337: This isn't an actual Iterator
@@ -1277,5 +1283,69 @@ mod tests {
             flush_on_finish_file: false,
         };
         dir_case.execute(&mut String::new()).unwrap();
+    }
+
+    #[test]
+    fn zip_iterable_allows_error_when_comment_contains_abutting_eocd() {
+        // Reproduces the fuzz_write_with_no_features crash (run 46165830876 / artifact 15273075375):
+        // an archive comment containing a fake EOCD whose declared central directory points at a
+        // real CDFH signature and abuts its own file offset (`cd_offset + cd_size == fake_eocd_pos`).
+        // `ZipIterable::try_new` must reject it per GHSA-wjr6-mhvj-cjvm, so `fuzz_write` must
+        // allow `ZipIterable::try_new` to return `Err` when `comment_contains_signature` is true.
+        let mut probe_writer = ZipWriter::new(Cursor::new(Vec::new()));
+        probe_writer
+            .start_file(
+                "a",
+                FullFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        let probe_archive = probe_writer.finish_into_readable().unwrap();
+        let cd_start = probe_archive.central_directory_start() as u32;
+        let fake_eocd_pos = probe_archive.into_inner().into_inner().len() as u32;
+        let abutting_cd_size = fake_eocd_pos - cd_start;
+
+        let mut fake_eocd = Vec::with_capacity(22);
+        fake_eocd.extend_from_slice(b"PK\x05\x06");
+        fake_eocd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        fake_eocd.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
+        fake_eocd.extend_from_slice(&u16::MAX.to_le_bytes()); // entries on disk (exceeds max_entries)
+        fake_eocd.extend_from_slice(&u16::MAX.to_le_bytes()); // total entries
+        fake_eocd.extend_from_slice(&abutting_cd_size.to_le_bytes()); // cd_size -> abuts fake_eocd_pos
+        fake_eocd.extend_from_slice(&cd_start.to_le_bytes()); // cd_offset -> points to real CDFH
+        fake_eocd.extend_from_slice(&0u16.to_le_bytes()); // trailing comment len = 0
+
+        assert!(contains_eocd_signature(&fake_eocd));
+
+        // Verify directly that `ZipIterable::try_new` rejects this abutting fake EOCD.
+        let mut raw_writer = ZipWriter::new(Cursor::new(Vec::new()));
+        raw_writer
+            .start_file(
+                "a",
+                FullFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        raw_writer
+            .set_raw_comment(fake_eocd.clone().into_boxed_slice())
+            .unwrap();
+        let bytes = raw_writer.finish().unwrap().into_inner();
+        assert!(ZipIterable::try_new(Cursor::new(&bytes), Config::default()).is_err());
+
+        // `FuzzTestCase::execute` must accept that rejection without panicking.
+        let case = FuzzTestCase {
+            initial_junk: Box::new([]),
+            operations: vec![
+                (write_file("a"), false),
+                (
+                    file_operation(
+                        BasicFileOperation::SetArchiveComment(fake_eocd.into_boxed_slice()),
+                        "",
+                    ),
+                    false,
+                ),
+            ]
+            .into_boxed_slice(),
+            flush_on_finish_file: false,
+        };
+        case.execute(&mut String::new()).unwrap();
     }
 }
