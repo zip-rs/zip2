@@ -806,13 +806,13 @@ impl FileOptions<'_, '_, ExtendedFileOptions> {
         accessed: Option<std::time::SystemTime>,
         created: Option<std::time::SystemTime>,
     ) -> ZipResult<Self> {
+        self.extended_options
+            .add_system_times(modified, accessed, created)?;
         if let Some(mod_time) = modified
             && let Ok(dos_dt) = DateTime::try_from(mod_time)
         {
             self.last_modified_time = dos_dt;
         }
-        self.extended_options
-            .add_system_times(modified, accessed, created)?;
         Ok(self)
     }
 

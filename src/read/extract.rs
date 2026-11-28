@@ -1398,6 +1398,7 @@ fn entry_timestamps_from_metadata(
 /// Applies timestamps to a directory or regular file anchored beneath `dest` without
 /// following symbolic links, NTFS junctions, or disallowed reparse points, and without
 /// ever altering `dest` itself.
+// Parameters are unused on non-Unix/non-Windows targets (e.g. wasm32) where directory timestamp setting is a no-op.
 #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
 pub(crate) fn set_entry_times_beneath(
     dest: &Path,

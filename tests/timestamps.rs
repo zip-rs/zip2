@@ -136,22 +136,24 @@ fn roundtrip_from_fs_metadata_and_stream_extract() {
     let src_file = src_dir.path().join("sample.txt");
     let mtime = UNIX_EPOCH + Duration::new(1_680_000_000, 123_000_000);
     let atime = UNIX_EPOCH + Duration::new(1_680_000_500, 456_000_000);
+    #[cfg(windows)]
     let ctime = UNIX_EPOCH + Duration::new(1_679_999_000, 789_000_000);
     {
         let mut f = fs::File::create(&src_file).unwrap();
         f.write_all(b"from metadata").unwrap();
-        let mut times = fs::FileTimes::new().set_modified(mtime).set_accessed(atime);
+        let times = fs::FileTimes::new().set_modified(mtime).set_accessed(atime);
         #[cfg(windows)]
-        {
+        let times = {
             use std::os::windows::fs::FileTimesExt;
-            times = times.set_created(ctime);
-        }
+            times.set_created(ctime)
+        };
         f.set_times(times).unwrap();
     }
 
     let src_meta = fs::metadata(&src_file).unwrap();
     let expected_mtime = src_meta.modified().unwrap();
     let expected_atime = src_meta.accessed().unwrap();
+    #[cfg(windows)]
     let expected_ctime = src_meta.created().ok();
 
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -389,20 +391,27 @@ fn directory_timestamp_extraction_does_not_follow_preexisting_symlink_outside_de
     let outside_mtime_before = fs::metadata(&outside).unwrap().modified().unwrap();
 
     // Place a symlink or junction named `escape` inside `dest` pointing to `outside`.
-    let link = dest.join("escape");
-    #[cfg(unix)]
-    let link_created = std::os::unix::fs::symlink(&outside, &link).is_ok();
-    #[cfg(windows)]
-    let link_created = std::process::Command::new("cmd.exe")
-        .arg("/C")
-        .arg("mklink")
-        .arg("/J")
-        .arg(&link)
-        .arg(&outside)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    #[cfg(any(unix, windows))]
+    let link_created = {
+        let link = dest.join("escape");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd.exe")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&link)
+                .arg(&outside)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
     #[cfg(not(any(unix, windows)))]
     let link_created = false;
 
