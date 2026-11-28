@@ -85,6 +85,7 @@ pub struct ExtractOptions<F = fn(&Path) -> bool> {
     pub(crate) symlink_action: SymlinkExtractAction,
     pub(crate) size_limit: Option<u64>,
     pub(crate) enforce_header_consistency: bool,
+    pub(crate) preserve_timestamps: bool,
     pub(crate) root_dir_filter: Option<F>,
 }
 
@@ -97,6 +98,7 @@ impl<F> core::fmt::Debug for ExtractOptions<F> {
                 "enforce_header_consistency",
                 &self.enforce_header_consistency,
             )
+            .field("preserve_timestamps", &self.preserve_timestamps)
             .field(
                 "root_dir_filter",
                 &self.root_dir_filter.as_ref().map(|_| "<filter>"),
@@ -111,6 +113,7 @@ impl Default for ExtractOptions {
             symlink_action: SymlinkExtractAction::default(),
             size_limit: None,
             enforce_header_consistency: false,
+            preserve_timestamps: true,
             root_dir_filter: None,
         }
     }
@@ -145,6 +148,7 @@ impl<F> ExtractOptions<F> {
             symlink_action: self.symlink_action,
             size_limit: self.size_limit,
             enforce_header_consistency: self.enforce_header_consistency,
+            preserve_timestamps: self.preserve_timestamps,
             root_dir_filter: Some(filter),
         }
     }
@@ -172,6 +176,20 @@ impl<F> ExtractOptions<F> {
     pub fn enforce_header_consistency(self, enforce: bool) -> Self {
         Self {
             enforce_header_consistency: enforce,
+            ..self
+        }
+    }
+
+    /// Configure whether file and directory timestamps from the archive are preserved during
+    /// extraction.
+    ///
+    /// Enabled (`true`) by default. When enabled, modification and access timestamps (and
+    /// creation timestamps on Windows) are restored using NTFS (`0x000A`), Extended Timestamp
+    /// (`0x5455`), or MS-DOS header timestamps in that order of precedence.
+    #[must_use]
+    pub fn preserve_timestamps(self, preserve: bool) -> Self {
+        Self {
+            preserve_timestamps: preserve,
             ..self
         }
     }
@@ -1251,12 +1269,16 @@ pub(crate) fn move_staged_file_beneath(
             ));
         }
         let mut src_file = std::fs::File::from(src_fd);
+        // Capture timestamps before `io::copy` reads from `src_file` (reading can update `atime`).
+        let src_times = entry_timestamps_from_metadata(&src_file.metadata()?);
         let mut dst_file = create_outfile_beneath(dest, outpath, None)?;
         if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
             cleanup_partial_outfile_beneath(dest, outpath, dst_file);
             return Err(e);
         }
+        apply_file_times_on_handle(&dst_file, &src_times)?;
         drop(src_file);
+        // SAFETY: `from_dirfd` is a valid open directory fd and `from_c` is a valid NUL-terminated C string.
         let _ = unsafe { libc::unlinkat(from_dirfd.as_raw_fd(), from_c.as_ptr(), 0) };
         Ok(())
     }
@@ -1288,6 +1310,9 @@ pub(crate) fn move_staged_file_beneath(
                 }
                 return Ok(());
             }
+            // Capture timestamps from `symlink_metadata` before opening/reading `from`
+            // so NTFS access-time updates on read do not clobber the staged `atime`.
+            let src_times = entry_timestamps_from_metadata(&from_meta);
             let mut dst_file = create_outfile(outpath, None, Some(dest))?;
             {
                 let mut src_file = std::fs::File::open(from)?;
@@ -1296,6 +1321,7 @@ pub(crate) fn move_staged_file_beneath(
                     cleanup_partial_outfile_beneath(dest, outpath, dst_file);
                     return Err(e);
                 }
+                apply_file_times_on_handle(&dst_file, &src_times)?;
             }
             let _ = std::fs::remove_file(from);
             Ok(())
@@ -1327,15 +1353,159 @@ pub(crate) fn move_staged_file_beneath(
             if e.kind() != std::io::ErrorKind::CrossesDevices {
                 return Err(e);
             }
+            let src_times = entry_timestamps_from_metadata(&std::fs::symlink_metadata(from)?);
             let mut dst_file = create_outfile(outpath, None, Some(dest))?;
             {
                 let mut src_file = std::fs::File::open(from)?;
                 std::io::copy(&mut src_file, &mut dst_file)?;
+                apply_file_times_on_handle(&dst_file, &src_times)?;
             }
             let _ = std::fs::remove_file(from);
         }
         Ok(())
     }
+}
+
+fn ignore_unsupported_time_error(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Applies resolved timestamps directly to an already-open file handle.
+pub(crate) fn apply_file_times_on_handle(
+    file: &std::fs::File,
+    timestamps: &crate::extra_fields::EntryTimestamps,
+) -> std::io::Result<()> {
+    let Some(file_times) = timestamps.to_file_times() else {
+        return Ok(());
+    };
+    ignore_unsupported_time_error(file.set_times(file_times))
+}
+
+fn entry_timestamps_from_metadata(
+    meta: &std::fs::Metadata,
+) -> crate::extra_fields::EntryTimestamps {
+    crate::extra_fields::EntryTimestamps {
+        modified: meta.modified().ok(),
+        accessed: meta.accessed().ok(),
+        created: meta.created().ok(),
+    }
+}
+
+/// Applies timestamps to a directory or regular file anchored beneath `dest` without
+/// following symbolic links, NTFS junctions, or disallowed reparse points, and without
+/// ever altering `dest` itself.
+#[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+pub(crate) fn set_entry_times_beneath(
+    dest: &Path,
+    path: &Path,
+    timestamps: &crate::extra_fields::EntryTimestamps,
+    expect_dir: bool,
+) -> std::io::Result<()> {
+    let Some(file_times) = timestamps.to_file_times() else {
+        return Ok(());
+    };
+    if path == dest {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+            return Ok(());
+        };
+        // Every ancestor from `dest` to `parent` is walked via `openat` + `O_DIRECTORY | O_NOFOLLOW`.
+        let dirfd = open_dir_beneath(dest, parent, false)?;
+        let name = cstr(file_name)?;
+        let open_flags = if expect_dir {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        };
+        // SAFETY: `dirfd` is an open directory fd and `name` is NUL-terminated.
+        let raw = unsafe { libc::openat(dirfd.as_raw_fd(), name.as_ptr(), open_flags) };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if is_nofollow_error(&err) || err.raw_os_error() == Some(libc::ENOTDIR) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        // SAFETY: `raw` is a newly opened, valid file descriptor owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // Verify the opened fd's file type directly via `fstat` (eliminating TOCTOU between
+        // path lookup and open, e.g. a concurrent swap to a FIFO or device node).
+        // SAFETY: `libc::stat` is a plain C struct where an all-zero bit pattern is valid.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `fd` is an open file descriptor and `&mut st` is writable.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let expected_type = if expect_dir {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        };
+        if (stat_mode(&st) & libc::S_IFMT) != expected_type {
+            // Never set timestamps on symlinks, FIFOs, devices, or mismatched entry types.
+            return Ok(());
+        }
+        let file = std::fs::File::from(fd);
+        ignore_unsupported_time_error(file.set_times(file_times))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+            GetFileInformationByHandle,
+        };
+
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let _pinned = open_dir_beneath_windows(dest, parent, false)?;
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 POD struct.
+        let mut info = unsafe { core::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: `handle` is a valid Win32 handle and `info` is a properly aligned writable buffer.
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if is_disallowed_reparse_handle(handle.as_raw_handle(), info.dwFileAttributes)? {
+            return Ok(());
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if is_dir != expect_dir {
+            return Ok(());
+        }
+        ignore_unsupported_time_error(handle.set_times(file_times))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(())
+    }
+}
+
+/// Applies timestamps to a directory anchored beneath `dest` without following symlinks.
+pub(crate) fn set_dir_times_beneath(
+    dest: &Path,
+    path: &Path,
+    timestamps: &crate::extra_fields::EntryTimestamps,
+) -> std::io::Result<()> {
+    set_entry_times_beneath(dest, path, timestamps, true)
 }
 
 /// Apply the read-only flag on `path` beneath `dest` on non-Unix platforms without
@@ -2104,6 +2274,7 @@ impl<R: Read + Seek> ZipArchive<R> {
         let ExtractOptions {
             symlink_action,
             enforce_header_consistency,
+            preserve_timestamps,
             root_dir_filter,
             ..
         } = extract_options;
@@ -2139,10 +2310,38 @@ impl<R: Read + Seek> ZipArchive<R> {
             .transpose()?;
 
         let mut files_by_unix_mode = UnixFileModes::default();
+        let mut dir_timestamps: std::collections::BTreeMap<
+            std::path::PathBuf,
+            (std::path::PathBuf, crate::extra_fields::EntryTimestamps),
+        > = std::collections::BTreeMap::new();
         let mut extract_buf = vec![0u8; EXTRACT_BUFFER_SIZE];
         let mut created_dirs = std::collections::HashSet::new();
 
         for i in 0..self.len() {
+            let entry_timestamps = if preserve_timestamps {
+                let (_, data) = self
+                    .shared
+                    .files
+                    .get_index(i)
+                    .ok_or(ZipError::FileNotFound)?;
+                if data.is_symlink() {
+                    crate::extra_fields::EntryTimestamps::default()
+                } else {
+                    let local_extra = if data.has_complete_ntfs_timestamps() {
+                        Vec::new()
+                    } else {
+                        data.read_local_timestamp_extra_fields(&mut self.reader)?
+                    };
+                    crate::extra_fields::EntryTimestamps::resolve(
+                        &data.extra_fields.inner,
+                        Some(&local_extra),
+                        data.last_modified_time,
+                    )
+                }
+            } else {
+                crate::extra_fields::EntryTimestamps::default()
+            };
+
             let read_options = crate::read::ZipReadOptions::new()
                 .enforce_header_consistency(enforce_header_consistency);
             let mut file = self.by_index_with_options(i, read_options)?;
@@ -2237,6 +2436,14 @@ impl<R: Read + Seek> ZipArchive<R> {
                 if created_dirs.insert(outpath.clone()) {
                     make_writable_dir_all(&outpath, Some(directory.as_ref()))?;
                 }
+                if preserve_timestamps && outpath != directory {
+                    let key = normalized_path_key(&outpath);
+                    if !entry_timestamps.is_empty() {
+                        dir_timestamps.insert(key, (outpath.clone(), entry_timestamps));
+                    } else {
+                        dir_timestamps.remove(&key);
+                    }
+                }
                 // Check for real permissions, which we'll set in a second pass.
                 if outpath != directory
                     && let Some(mode) = file.unix_mode()
@@ -2278,13 +2485,17 @@ impl<R: Read + Seek> ZipArchive<R> {
                 } else {
                     files_by_unix_mode.clear_mode(&outpath);
                 }
-                // Set original timestamp.
-                #[cfg(feature = "chrono")]
-                if let Some(last_modified) = file.last_modified()
-                    && let Some(t) = last_modified.datetime_to_systemtime()
-                {
-                    outfile.set_modified(t)?;
+                if preserve_timestamps {
+                    apply_file_times_on_handle(&outfile, &entry_timestamps)?;
                 }
+            }
+        }
+
+        // Apply directory timestamps children-first before locking down directory permissions,
+        // so child creation does not clobber parent mtimes and read-only modes do not block updates.
+        if preserve_timestamps {
+            for (_key, (path, timestamps)) in dir_timestamps.into_iter().rev() {
+                set_dir_times_beneath(directory.as_ref(), &path, &timestamps)?;
             }
         }
 
@@ -2409,6 +2620,7 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
         let ExtractOptions {
             symlink_action,
             enforce_header_consistency,
+            preserve_timestamps,
             root_dir_filter,
             ..
         } = extract_options;
@@ -2439,6 +2651,10 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
             .transpose()?;
 
         let mut files_by_unix_mode = UnixFileModes::default();
+        let mut dir_timestamps: std::collections::BTreeMap<
+            std::path::PathBuf,
+            (std::path::PathBuf, crate::extra_fields::EntryTimestamps),
+        > = std::collections::BTreeMap::new();
         let mut created_dirs = std::collections::HashSet::new();
         let mut regular_files: indexmap::IndexMap<std::path::PathBuf, (std::path::PathBuf, usize)> =
             indexmap::IndexMap::new();
@@ -2546,6 +2762,24 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 if created_dirs.insert(outpath.clone()) {
                     make_writable_dir_all(&outpath, Some(directory.as_ref()))?;
                 }
+                if preserve_timestamps && outpath != directory {
+                    let local_extra = if data.has_complete_ntfs_timestamps() {
+                        Vec::new()
+                    } else {
+                        data.read_local_timestamp_extra_fields(&mut self.reader)?
+                    };
+                    let timestamps = crate::extra_fields::EntryTimestamps::resolve(
+                        &data.extra_fields.inner,
+                        Some(&local_extra),
+                        data.last_modified_time,
+                    );
+                    let key = normalized_path_key(&outpath);
+                    if !timestamps.is_empty() {
+                        dir_timestamps.insert(key, (outpath.clone(), timestamps));
+                    } else {
+                        dir_timestamps.remove(&key);
+                    }
+                }
                 if outpath != directory
                     && let Some(mode) = data.unix_mode()
                 {
@@ -2569,6 +2803,8 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 .map_init(
                     || -> std::io::Result<(ZipArchive<R>, Vec<u8>)> {
                         let reader = reader_factory()?;
+                        // SAFETY: `reader_factory` produces an independent reader over the exact same
+                        // underlying archive from which `metadata` was parsed.
                         let archive = unsafe {
                             ZipArchive::unsafe_new_with_metadata(reader, metadata.clone())
                         };
@@ -2584,6 +2820,26 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                                     e.to_string(),
                                 )));
                             }
+                        };
+
+                        let entry_timestamps = if preserve_timestamps {
+                            let (_, data) = archive
+                                .shared
+                                .files
+                                .get_index(idx)
+                                .ok_or(ZipError::FileNotFound)?;
+                            let local_extra = if data.has_complete_ntfs_timestamps() {
+                                Vec::new()
+                            } else {
+                                data.read_local_timestamp_extra_fields(&mut archive.reader)?
+                            };
+                            crate::extra_fields::EntryTimestamps::resolve(
+                                &data.extra_fields.inner,
+                                Some(&local_extra),
+                                data.last_modified_time,
+                            )
+                        } else {
+                            crate::extra_fields::EntryTimestamps::default()
                         };
 
                         let read_options = crate::read::ZipReadOptions::new()
@@ -2618,11 +2874,8 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                             return Err(e.into());
                         }
 
-                        #[cfg(feature = "chrono")]
-                        if let Some(last_modified) = file.last_modified()
-                            && let Some(t) = last_modified.datetime_to_systemtime()
-                        {
-                            let _ = outfile.set_modified(t);
+                        if preserve_timestamps {
+                            apply_file_times_on_handle(&outfile, &entry_timestamps)?;
                         }
 
                         Ok((outpath, file.unix_mode()))
@@ -2637,6 +2890,12 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 files_by_unix_mode.add_mode(path, m);
             } else {
                 files_by_unix_mode.clear_mode(&path);
+            }
+        }
+
+        if preserve_timestamps {
+            for (_key, (path, timestamps)) in dir_timestamps.into_iter().rev() {
+                set_dir_times_beneath(directory.as_ref(), &path, &timestamps)?;
             }
         }
 
@@ -3053,6 +3312,64 @@ mod tests {
             windows_case_key(Path::new(r"C:\dest\i\u{307}.txt"))
         );
     }
+
+    #[test]
+    fn windows_set_dir_times_beneath_skips_dest_and_does_not_follow_junction() {
+        use super::set_dir_times_beneath;
+        use crate::extra_fields::EntryTimestamps;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = tempfile::TempDir::with_prefix("win_dir_times").unwrap();
+        let outside = root.path().join("outside");
+        let dest = root.path().join("dest");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let dest = dest.canonicalize().unwrap();
+
+        let target_time = UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_700);
+        let ts = EntryTimestamps {
+            modified: Some(target_time),
+            accessed: Some(target_time),
+            created: Some(target_time),
+        };
+
+        // 1. Must never alter `dest` itself.
+        let dest_before = dest.metadata().unwrap().modified().unwrap();
+        set_dir_times_beneath(&dest, &dest, &ts).unwrap();
+        assert_eq!(dest.metadata().unwrap().modified().unwrap(), dest_before);
+
+        // 2. Must update a real subdirectory inside `dest`.
+        let real_sub = dest.join("real_sub");
+        std::fs::create_dir(&real_sub).unwrap();
+        set_dir_times_beneath(&dest, &real_sub, &ts).unwrap();
+        assert_eq!(
+            real_sub.metadata().unwrap().modified().unwrap(),
+            target_time
+        );
+        assert_eq!(real_sub.metadata().unwrap().created().unwrap(), target_time);
+
+        // 3. Must NOT follow an NTFS junction pointing to `outside`.
+        let outside_before = outside.metadata().unwrap().modified().unwrap();
+        let junction = dest.join("dir_junction");
+        let status = std::process::Command::new("cmd.exe")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if status.success() {
+            set_dir_times_beneath(&dest, &junction, &ts).unwrap();
+            assert_eq!(
+                outside.metadata().unwrap().modified().unwrap(),
+                outside_before,
+                "set_dir_times_beneath must not follow a junction to alter outside directory timestamps"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, unix, not(miri)))]
@@ -3181,5 +3498,51 @@ mod unix_tests {
         f2.write_all(b"ok").unwrap();
         drop(f2);
         assert_eq!(std::fs::read(&file2).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn unix_set_dir_times_beneath_skips_dest_and_does_not_follow_symlink() {
+        use super::set_dir_times_beneath;
+        use crate::extra_fields::EntryTimestamps;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = tempfile::TempDir::with_prefix("unix_dir_times").unwrap();
+        let outside = root.path().join("outside");
+        let dest = root.path().join("dest");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let dest = dest.canonicalize().unwrap();
+
+        let target_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let ts = EntryTimestamps {
+            modified: Some(target_time),
+            accessed: Some(target_time),
+            created: None,
+        };
+
+        // 1. Must never alter `dest` itself.
+        let dest_before = dest.metadata().unwrap().modified().unwrap();
+        set_dir_times_beneath(&dest, &dest, &ts).unwrap();
+        assert_eq!(dest.metadata().unwrap().modified().unwrap(), dest_before);
+
+        // 2. Must update a real subdirectory inside `dest`.
+        let real_sub = dest.join("real_sub");
+        std::fs::create_dir(&real_sub).unwrap();
+        set_dir_times_beneath(&dest, &real_sub, &ts).unwrap();
+        assert_eq!(
+            real_sub.metadata().unwrap().modified().unwrap(),
+            target_time
+        );
+
+        // 3. Must NOT follow a directory symlink pointing outside `dest`.
+        let outside_before = outside.metadata().unwrap().modified().unwrap();
+        let link = dest.join("dir_link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        set_dir_times_beneath(&dest, &link, &ts).unwrap();
+        assert_eq!(
+            outside.metadata().unwrap().modified().unwrap(),
+            outside_before,
+            "set_dir_times_beneath must not follow a symlink to alter outside directory timestamps"
+        );
     }
 }

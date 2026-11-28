@@ -339,6 +339,51 @@ impl ExtendedFileOptions {
     ) -> ZipResult<()> {
         self.add_ntfs_times(mtime.to_raw(), atime.to_raw(), ctime.to_raw())
     }
+
+    /// Adds high-precision timestamp extra fields for the provided [`std::time::SystemTime`]
+    /// values, replacing any previously added Extended Timestamp (`0x5455`) or NTFS (`0x000A`)
+    /// extra fields atomically.
+    ///
+    /// * Writes an Extended Timestamp (`0x5455`) extra field if at least one provided
+    ///   timestamp fits in unsigned 32-bit UNIX epoch seconds.
+    /// * Writes an NTFS (`0x000A`) extra field (100-nanosecond precision) if at least one
+    ///   provided timestamp converts to a non-zero Windows FILETIME, encoding omitted or
+    ///   out-of-range fields as `0`.
+    ///
+    /// If validation or extra-field size limits fail, `self` is left unchanged.
+    pub fn add_system_times(
+        &mut self,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        created: Option<std::time::SystemTime>,
+    ) -> ZipResult<()> {
+        use crate::extra_fields::{
+            UsedExtraField, system_time_to_filetime, system_time_to_unix_u32,
+        };
+
+        let mut staged = self.clone();
+        Arc::make_mut(&mut staged.extra_fields).retain(|field| {
+            let id = field.header_id;
+            id != UsedExtraField::ExtendedTimestamp.as_u16() && id != UsedExtraField::Ntfs.as_u16()
+        });
+
+        let ext_mod = modified.and_then(system_time_to_unix_u32);
+        let ext_acc = accessed.and_then(system_time_to_unix_u32);
+        let ext_cre = created.and_then(system_time_to_unix_u32);
+        if ext_mod.is_some() || ext_acc.is_some() || ext_cre.is_some() {
+            staged.add_extended_timestamp(ext_mod, ext_acc, ext_cre)?;
+        }
+
+        let ntfs_mod = modified.and_then(system_time_to_filetime).unwrap_or(0);
+        let ntfs_acc = accessed.and_then(system_time_to_filetime).unwrap_or(0);
+        let ntfs_cre = created.and_then(system_time_to_filetime).unwrap_or(0);
+        if ntfs_mod != 0 || ntfs_acc != 0 || ntfs_cre != 0 {
+            staged.add_ntfs_times(ntfs_mod, ntfs_acc, ntfs_cre)?;
+        }
+
+        *self = staged;
+        Ok(())
+    }
 }
 
 impl Debug for ExtendedFileOptions {
@@ -746,6 +791,42 @@ impl FileOptions<'_, '_, ExtendedFileOptions> {
             .add_ntfs_file_times(mtime, atime, ctime)?;
         Ok(self)
     }
+
+    /// Sets the entry's modification, access, and creation timestamps from [`std::time::SystemTime`].
+    ///
+    /// * Updates the MS-DOS [`last_modified_time`](Self::last_modified_time) field when `modified`
+    ///   is `Some` and falls within the MS-DOS range (`1980-01-01` through `2107-12-31`).
+    /// * Writes an Extended Timestamp (`0x5455`) extra field if at least one timestamp fits in
+    ///   unsigned 32-bit UNIX epoch seconds.
+    /// * Writes an NTFS (`0x000A`) extra field (100-nanosecond precision) if at least one
+    ///   timestamp converts to a non-zero Windows FILETIME (encoding omitted fields as `0`).
+    pub fn with_system_times(
+        mut self,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        created: Option<std::time::SystemTime>,
+    ) -> ZipResult<Self> {
+        if let Some(mod_time) = modified
+            && let Ok(dos_dt) = DateTime::try_from(mod_time)
+        {
+            self.last_modified_time = dos_dt;
+        }
+        self.extended_options
+            .add_system_times(modified, accessed, created)?;
+        Ok(self)
+    }
+
+    /// Copies the modification, access, and creation timestamps from a filesystem
+    /// [`std::fs::Metadata`] value into this entry's options via [`Self::with_system_times`].
+    ///
+    /// Only timestamps are copied; permissions and other file options are left unchanged.
+    pub fn with_file_times_from_metadata(self, metadata: &std::fs::Metadata) -> ZipResult<Self> {
+        self.with_system_times(
+            metadata.modified().ok(),
+            metadata.accessed().ok(),
+            metadata.created().ok(),
+        )
+    }
 }
 
 impl<T: FileOptionExtension> FileOptions<'_, '_, T> {
@@ -833,6 +914,28 @@ impl<'k, 'n> FileOptions<'k, 'n, ()> {
     ) -> ZipResult<FullFileOptions<'k, 'n>> {
         self.into_full_options()
             .with_ntfs_file_times(mtime, atime, ctime)
+    }
+
+    /// Converts to [`FullFileOptions`] and sets modification, access, and creation timestamps
+    /// from [`std::time::SystemTime`]. See [`FullFileOptions::with_system_times`].
+    pub fn with_system_times(
+        self,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        created: Option<std::time::SystemTime>,
+    ) -> ZipResult<FullFileOptions<'k, 'n>> {
+        self.into_full_options()
+            .with_system_times(modified, accessed, created)
+    }
+
+    /// Converts to [`FullFileOptions`] and copies modification, access, and creation timestamps
+    /// from [`std::fs::Metadata`]. See [`FullFileOptions::with_file_times_from_metadata`].
+    pub fn with_file_times_from_metadata(
+        self,
+        metadata: &std::fs::Metadata,
+    ) -> ZipResult<FullFileOptions<'k, 'n>> {
+        self.into_full_options()
+            .with_file_times_from_metadata(metadata)
     }
 }
 

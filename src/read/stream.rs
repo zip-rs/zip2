@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 pub struct ZipStreamReader<R> {
     reader: R,
     enforce_header_consistency: bool,
+    preserve_timestamps: bool,
 }
 
 impl<R> ZipStreamReader<R> {
@@ -37,6 +38,7 @@ impl<R> ZipStreamReader<R> {
         Self {
             reader,
             enforce_header_consistency: false,
+            preserve_timestamps: true,
         }
     }
 
@@ -56,6 +58,16 @@ impl<R> ZipStreamReader<R> {
     #[must_use]
     pub const fn enforce_header_consistency(mut self, enforce: bool) -> Self {
         self.enforce_header_consistency = enforce;
+        self
+    }
+
+    /// Configure whether [`ZipStreamReader::extract`] preserves file and directory timestamps
+    /// from the archive.
+    ///
+    /// Enabled (`true`) by default.
+    #[must_use]
+    pub const fn preserve_timestamps(mut self, preserve: bool) -> Self {
+        self.preserve_timestamps = preserve;
         self
     }
 }
@@ -505,11 +517,20 @@ impl<R: Read> ZipStreamReader<R> {
     /// external attributes in the local headers of the entries
     pub fn extract<P: AsRef<Path>>(self, directory: P) -> ZipResult<()> {
         /// Destination, every entry written in this pass (raw local name -> the checked output
-        /// path `visit_file` wrote it to), and the modes the central directory gives them.
+        /// path `visit_file` wrote it to), and the modes/timestamps collected from local and central headers.
         struct Extractor {
             outpath: PathBuf,
+            preserve_timestamps: bool,
             resolved_paths: IndexMap<Box<[u8]>, PathBuf>,
             file_permissions: std::collections::BTreeMap<PathBuf, (PathBuf, u32)>,
+            dir_timestamps: std::collections::BTreeMap<
+                PathBuf,
+                (PathBuf, crate::extra_fields::TimestampAccumulator),
+            >,
+            file_timestamps: std::collections::BTreeMap<
+                PathBuf,
+                (PathBuf, crate::extra_fields::TimestampAccumulator, bool),
+            >,
             buf: Vec<u8>,
         }
         impl ZipStreamVisitor for Extractor {
@@ -571,6 +592,14 @@ impl<R: Read> ZipStreamReader<R> {
                 }
                 if file.is_dir() {
                     crate::read::extract::make_writable_dir_all(&outpath, Some(&self.outpath))?;
+                    if self.preserve_timestamps && outpath != self.outpath {
+                        let mut acc = crate::extra_fields::TimestampAccumulator::default();
+                        acc.apply_extra_fields(&file.data.extra_fields.inner);
+                        acc.apply_dos(file.last_modified());
+                        let key = crate::read::extract::normalized_path_key(&outpath);
+                        self.file_timestamps.remove(&key);
+                        self.dir_timestamps.insert(key, (outpath, acc));
+                    }
                 } else {
                     // Keep initial creation owner-only (`0o600`) when Unix permissions exist
                     // so unauthenticated bytes are not exposed to other users prior to the
@@ -591,6 +620,16 @@ impl<R: Read> ZipStreamReader<R> {
                         );
                         return Err(e.into());
                     }
+                    if self.preserve_timestamps {
+                        let mut acc = crate::extra_fields::TimestampAccumulator::default();
+                        acc.apply_extra_fields(&file.data.extra_fields.inner);
+                        acc.apply_dos(file.last_modified());
+                        let resolved = acc.resolve();
+                        crate::read::extract::apply_file_times_on_handle(&outfile, &resolved)?;
+                        let key = crate::read::extract::normalized_path_key(&outpath);
+                        self.dir_timestamps.remove(&key);
+                        self.file_timestamps.insert(key, (outpath, acc, false));
+                    }
                 }
 
                 Ok(())
@@ -604,9 +643,25 @@ impl<R: Read> ZipStreamReader<R> {
                 if let Some(outpath) = self.resolved_paths.get(metadata.name_raw()) {
                     let key = crate::read::extract::normalized_path_key(outpath);
                     if let Some(mode) = metadata.unix_mode() {
-                        self.file_permissions.insert(key, (outpath.clone(), mode));
+                        self.file_permissions
+                            .insert(key.clone(), (outpath.clone(), mode));
                     } else {
                         self.file_permissions.remove(&key);
+                    }
+                    if self.preserve_timestamps {
+                        if let Some((_, acc)) = self.dir_timestamps.get_mut(&key) {
+                            acc.apply_central_extra_fields(&metadata.data.extra_fields.inner);
+                            acc.apply_central_dos(metadata.last_modified());
+                        } else if let Some((_, acc, needs_update)) =
+                            self.file_timestamps.get_mut(&key)
+                        {
+                            let before = acc.resolve();
+                            acc.apply_central_extra_fields(&metadata.data.extra_fields.inner);
+                            acc.apply_central_dos(metadata.last_modified());
+                            if acc.resolve() != before {
+                                *needs_update = true;
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -648,11 +703,21 @@ impl<R: Read> ZipStreamReader<R> {
                     crate::read::extract::move_staged_file_beneath(dest, staging, &from, &outpath)?;
                 }
                 let old_key = crate::read::extract::normalized_path_key(staged);
+                let new_key = crate::read::extract::normalized_path_key(&outpath);
                 if let Some((_, mode)) = extractor.file_permissions.remove(&old_key) {
-                    let new_key = crate::read::extract::normalized_path_key(&outpath);
                     extractor
                         .file_permissions
-                        .insert(new_key, (outpath.clone(), mode));
+                        .insert(new_key.clone(), (outpath.clone(), mode));
+                }
+                if let Some((_, acc)) = extractor.dir_timestamps.remove(&old_key) {
+                    extractor
+                        .dir_timestamps
+                        .insert(new_key.clone(), (outpath.clone(), acc));
+                }
+                if let Some((_, acc, needs_update)) = extractor.file_timestamps.remove(&old_key) {
+                    extractor
+                        .file_timestamps
+                        .insert(new_key, (outpath.clone(), acc, needs_update));
                 }
                 *staged = outpath;
             }
@@ -664,6 +729,7 @@ impl<R: Read> ZipStreamReader<R> {
         // Creates the caller-chosen extraction root itself before canonicalizing it; no untrusted archive path is involved.
         fs::create_dir_all(&directory)?;
         let directory = directory.as_ref().canonicalize()?;
+        let preserve_timestamps = self.preserve_timestamps;
 
         // The headers are only checked after the last entry, so write nothing to `directory`
         // before that.
@@ -675,8 +741,11 @@ impl<R: Read> ZipStreamReader<R> {
 
         let mut extractor = Extractor {
             outpath: staging.clone().unwrap_or_else(|| directory.clone()),
+            preserve_timestamps,
             resolved_paths: IndexMap::new(),
             file_permissions: Default::default(),
+            dir_timestamps: Default::default(),
+            file_timestamps: Default::default(),
             buf: vec![0u8; crate::read::extract::EXTRACT_BUFFER_SIZE],
         };
         let visited = self.visit(&mut extractor);
@@ -711,6 +780,23 @@ impl<R: Read> ZipStreamReader<R> {
             removed?;
         } else {
             visited?;
+        }
+
+        if preserve_timestamps {
+            for (_key, (path, acc, needs_update)) in extractor.file_timestamps {
+                if needs_update {
+                    let resolved = acc.resolve();
+                    crate::read::extract::set_entry_times_beneath(
+                        &directory, &path, &resolved, false,
+                    )?;
+                }
+            }
+            for (_key, (path, acc)) in extractor.dir_timestamps.into_iter().rev() {
+                let resolved = acc.resolve();
+                if !resolved.is_empty() {
+                    crate::read::extract::set_dir_times_beneath(&directory, &path, &resolved)?;
+                }
+            }
         }
 
         // As `ZipArchive::extract`: children before parents, so a read-only directory does not
