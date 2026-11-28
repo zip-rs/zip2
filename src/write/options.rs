@@ -1,6 +1,6 @@
 //! Write Options
 
-use crate::extra_fields::{ExtendedTimestamp, Ntfs};
+use crate::extra_fields::ExtendedTimestamp;
 use core::fmt::Debug;
 use core::marker::PhantomData;
 use std::sync::Arc;
@@ -260,6 +260,59 @@ impl ExtendedFileOptions {
         }
     }
 
+    /// Encodes an Extended Timestamp (`0x5455`) extra-field payload into fixed stack buffers,
+    /// returning `(local_buf, local_len, central_buf, central_len)`.
+    #[inline]
+    fn encode_extended_timestamp_payloads(
+        modified: Option<u32>,
+        accessed: Option<u32>,
+        created: Option<u32>,
+    ) -> ([u8; 13], usize, [u8; 5], usize) {
+        let flags = u8::from(modified.is_some())
+            | (u8::from(accessed.is_some()) << 1)
+            | (u8::from(created.is_some()) << 2);
+
+        let mut local = [0u8; 13];
+        local[0] = flags;
+        let mut local_len = 1usize;
+        if let Some(m) = modified {
+            local[local_len..local_len + 4].copy_from_slice(&m.to_le_bytes());
+            local_len += 4;
+        }
+        if let Some(a) = accessed {
+            local[local_len..local_len + 4].copy_from_slice(&a.to_le_bytes());
+            local_len += 4;
+        }
+        if let Some(c) = created {
+            local[local_len..local_len + 4].copy_from_slice(&c.to_le_bytes());
+            local_len += 4;
+        }
+
+        let mut central = [0u8; 5];
+        central[0] = flags;
+        let central_len = if let Some(m) = modified {
+            central[1..5].copy_from_slice(&m.to_le_bytes());
+            5
+        } else {
+            1
+        };
+
+        (local, local_len, central, central_len)
+    }
+
+    /// Encodes an NTFS (`0x000A`) extra-field 32-byte payload on the stack.
+    #[inline]
+    fn encode_ntfs_payload(mtime: u64, atime: u64, ctime: u64) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        // bytes 0..4: reserved (0u32)
+        buf[4..6].copy_from_slice(&0x0001u16.to_le_bytes()); // attribute tag: file times
+        buf[6..8].copy_from_slice(&24u16.to_le_bytes()); // attribute size
+        buf[8..16].copy_from_slice(&mtime.to_le_bytes());
+        buf[16..24].copy_from_slice(&atime.to_le_bytes());
+        buf[24..32].copy_from_slice(&ctime.to_le_bytes());
+        buf
+    }
+
     /// Adds an Extended Timestamp extra field (0x5455).
     ///
     /// If `modified` is provided, it will be written to both the local file header and central directory.
@@ -270,27 +323,20 @@ impl ExtendedFileOptions {
         accessed: Option<u32>,
         created: Option<u32>,
     ) -> ZipResult<()> {
-        let ts = ExtendedTimestamp::new(modified, accessed, created);
-        let mut local_buf = Vec::with_capacity(ts.full_size(true));
-        ts.write(&mut local_buf, true)?;
-        let mut central_buf = Vec::with_capacity(ts.full_size(false));
-        ts.write(&mut central_buf, false)?;
+        let (local_buf, local_len, central_buf, central_len) =
+            Self::encode_extended_timestamp_payloads(modified, accessed, created);
+        let local_payload = &local_buf[..local_len];
+        let central_payload = &central_buf[..central_len];
         let header_id = crate::extra_fields::UsedExtraField::ExtendedTimestamp.as_u16();
-        if local_buf == central_buf {
-            if let Some(payload) = local_buf.get(4..) {
-                self.add_extra_field(header_id, payload, false)
-            } else {
-                Ok(())
-            }
-        } else if let (Some(local_payload), Some(central_payload)) =
-            (local_buf.get(4..), central_buf.get(4..))
-        {
+        if local_payload == central_payload {
+            self.add_extra_field(header_id, local_payload, false)
+        } else {
             let extra_fields_len: usize = self
                 .extra_fields
                 .iter()
                 .map(|x| x.full_size(true).max(x.full_size(false)))
                 .sum();
-            let field_len = local_buf.len().max(central_buf.len());
+            let field_len = 4 + local_len.max(central_len);
             if extra_fields_len.saturating_add(field_len) > u16::MAX as usize {
                 return Err(invalid!("Extra data field would be longer than allowed"));
             }
@@ -304,29 +350,21 @@ impl ExtendedFileOptions {
             }
             Arc::make_mut(&mut self.extra_fields).push(CustomExtraField::new_with_central_data(
                 header_id,
-                local_payload.to_vec().into_boxed_slice(),
-                central_payload.to_vec().into_boxed_slice(),
+                Box::from(local_payload),
+                Box::from(central_payload),
             ));
-            Ok(())
-        } else {
             Ok(())
         }
     }
 
     /// Adds an NTFS extra field (0x000a) with Windows file times (100-nanosecond intervals since 1601-01-01).
     pub fn add_ntfs_times(&mut self, mtime: u64, atime: u64, ctime: u64) -> ZipResult<()> {
-        let ntfs = Ntfs::new(mtime, atime, ctime);
-        let mut buf = Vec::new();
-        ntfs.write(&mut buf)?;
-        if buf.len() >= 4 {
-            self.add_extra_field(
-                crate::extra_fields::UsedExtraField::Ntfs.as_u16(),
-                &buf[4..],
-                false,
-            )
-        } else {
-            Ok(())
-        }
+        let payload = Self::encode_ntfs_payload(mtime, atime, ctime);
+        self.add_extra_field(
+            crate::extra_fields::UsedExtraField::Ntfs.as_u16(),
+            payload,
+            false,
+        )
     }
 
     #[cfg(feature = "nt-time")]
@@ -361,27 +399,82 @@ impl ExtendedFileOptions {
             UsedExtraField, system_time_to_filetime, system_time_to_unix_u32,
         };
 
-        let mut staged = self.clone();
-        Arc::make_mut(&mut staged.extra_fields).retain(|field| {
-            let id = field.header_id;
-            id != UsedExtraField::ExtendedTimestamp.as_u16() && id != UsedExtraField::Ntfs.as_u16()
-        });
+        const EXT_ID: u16 = UsedExtraField::ExtendedTimestamp.as_u16();
+        const NTFS_ID: u16 = UsedExtraField::Ntfs.as_u16();
 
         let ext_mod = modified.and_then(system_time_to_unix_u32);
         let ext_acc = accessed.and_then(system_time_to_unix_u32);
         let ext_cre = created.and_then(system_time_to_unix_u32);
-        if ext_mod.is_some() || ext_acc.is_some() || ext_cre.is_some() {
-            staged.add_extended_timestamp(ext_mod, ext_acc, ext_cre)?;
-        }
+        let has_ext = ext_mod.is_some() || ext_acc.is_some() || ext_cre.is_some();
 
         let ntfs_mod = modified.and_then(system_time_to_filetime).unwrap_or(0);
         let ntfs_acc = accessed.and_then(system_time_to_filetime).unwrap_or(0);
         let ntfs_cre = created.and_then(system_time_to_filetime).unwrap_or(0);
-        if ntfs_mod != 0 || ntfs_acc != 0 || ntfs_cre != 0 {
-            staged.add_ntfs_times(ntfs_mod, ntfs_acc, ntfs_cre)?;
+        let has_ntfs = ntfs_mod != 0 || ntfs_acc != 0 || ntfs_cre != 0;
+
+        let ext_encoded =
+            has_ext.then(|| Self::encode_extended_timestamp_payloads(ext_mod, ext_acc, ext_cre));
+        let ext_full_len = ext_encoded.map_or(0, |(_, l, _, c)| 4 + l.max(c));
+        let ntfs_full_len = if has_ntfs { 4 + 32 } else { 0 };
+
+        // Validate total extra-field length before mutating `self.extra_fields` so failures
+        // remain strictly atomic without cloning the underlying `Arc<Vec<_>>`.
+        let mut retained_len = 0usize;
+        let mut has_existing_ts = false;
+        for field in self.extra_fields.iter() {
+            if field.header_id == EXT_ID || field.header_id == NTFS_ID {
+                has_existing_ts = true;
+            } else {
+                retained_len =
+                    retained_len.saturating_add(field.full_size(true).max(field.full_size(false)));
+            }
+        }
+        let total_len = retained_len
+            .saturating_add(ext_full_len)
+            .saturating_add(ntfs_full_len);
+        if total_len > u16::MAX as usize {
+            return Err(invalid!("Extra data field would be longer than allowed"));
         }
 
-        *self = staged;
+        let new_count = usize::from(has_ext) + usize::from(has_ntfs);
+        if new_count == 0 && !has_existing_ts {
+            return Ok(());
+        }
+
+        let fields = Arc::make_mut(&mut self.extra_fields);
+        if has_existing_ts {
+            fields.retain(|field| field.header_id != EXT_ID && field.header_id != NTFS_ID);
+        }
+        fields.reserve(new_count);
+
+        if let Some((local_buf, local_len, central_buf, central_len)) = ext_encoded {
+            let local_payload = &local_buf[..local_len];
+            let central_payload = &central_buf[..central_len];
+            debug_assert!(
+                Self::extra_field_parses(EXT_ID, local_payload, false)
+                    && Self::extra_field_parses(EXT_ID, central_payload, true)
+            );
+            if local_payload == central_payload {
+                fields.push(CustomExtraField::new(
+                    false,
+                    EXT_ID,
+                    Box::from(local_payload),
+                ));
+            } else {
+                fields.push(CustomExtraField::new_with_central_data(
+                    EXT_ID,
+                    Box::from(local_payload),
+                    Box::from(central_payload),
+                ));
+            }
+        }
+
+        if has_ntfs {
+            let payload = Self::encode_ntfs_payload(ntfs_mod, ntfs_acc, ntfs_cre);
+            debug_assert!(Self::extra_field_parses(NTFS_ID, &payload, false));
+            fields.push(CustomExtraField::new(false, NTFS_ID, Box::from(payload)));
+        }
+
         Ok(())
     }
 }
