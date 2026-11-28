@@ -1331,10 +1331,19 @@ mod tests {
         assert!(ZipIterable::try_new(Cursor::new(&bytes), Config::default()).is_err());
 
         // `FuzzTestCase::execute` must accept that rejection without panicking.
+        // Use `Stored` so the test also passes under write-only `deflate-zopfli` builds.
+        let stored_file = file_operation(
+            BasicFileOperation::WriteNormalFile {
+                contents: Vec::new().into_boxed_slice(),
+                options: FullFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            },
+            "a",
+        );
         let case = FuzzTestCase {
             initial_junk: Box::new([]),
             operations: vec![
-                (write_file("a"), false),
+                (stored_file, false),
                 (
                     file_operation(
                         BasicFileOperation::SetArchiveComment(fake_eocd.into_boxed_slice()),
