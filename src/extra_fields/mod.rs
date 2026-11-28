@@ -48,6 +48,7 @@ impl EntryTimestamps {
     /// 1. NTFS (`0x000A`, 100-ns precision) per field when non-zero.
     /// 2. Extended Timestamp (`0x5455`, 1-second UTC) per field.
     /// 3. MS-DOS `DateTime` (2-second UTC) for `modified`.
+    #[cfg(test)]
     pub(crate) fn resolve(
         central_extra_fields: &[ExtraField],
         local_extra_fields: Option<&[ExtraField]>,
@@ -99,6 +100,50 @@ pub(crate) struct TimestampAccumulator {
 }
 
 impl TimestampAccumulator {
+    pub(crate) fn apply_ntfs(&mut self, ntfs: &Ntfs) {
+        self.apply_ntfs_inner(ntfs, false);
+    }
+
+    pub(crate) fn apply_extended_timestamp(&mut self, ts: &ExtendedTimestamp) {
+        self.apply_extended_timestamp_inner(ts, false);
+    }
+
+    fn apply_ntfs_inner(&mut self, ntfs: &Ntfs, override_existing: bool) {
+        if let Some(t) = ntfs.modified_system_time()
+            && (override_existing || self.ntfs_modified.is_none())
+        {
+            self.ntfs_modified = Some(t);
+        }
+        if let Some(t) = ntfs.accessed_system_time()
+            && (override_existing || self.ntfs_accessed.is_none())
+        {
+            self.ntfs_accessed = Some(t);
+        }
+        if let Some(t) = ntfs.created_system_time()
+            && (override_existing || self.ntfs_created.is_none())
+        {
+            self.ntfs_created = Some(t);
+        }
+    }
+
+    fn apply_extended_timestamp_inner(&mut self, ts: &ExtendedTimestamp, override_existing: bool) {
+        if let Some(t) = ts.modified_system_time()
+            && (override_existing || self.ext_modified.is_none())
+        {
+            self.ext_modified = Some(t);
+        }
+        if let Some(t) = ts.accessed_system_time()
+            && (override_existing || self.ext_accessed.is_none())
+        {
+            self.ext_accessed = Some(t);
+        }
+        if let Some(t) = ts.created_system_time()
+            && (override_existing || self.ext_created.is_none())
+        {
+            self.ext_created = Some(t);
+        }
+    }
+
     pub(crate) fn apply_extra_fields(&mut self, extra_fields: &[ExtraField]) {
         self.apply_extra_fields_inner(extra_fields, false);
     }
@@ -113,39 +158,9 @@ impl TimestampAccumulator {
     fn apply_extra_fields_inner(&mut self, extra_fields: &[ExtraField], override_existing: bool) {
         for field in extra_fields {
             match field {
-                ExtraField::Ntfs(ntfs) => {
-                    if let Some(t) = ntfs.modified_system_time()
-                        && (override_existing || self.ntfs_modified.is_none())
-                    {
-                        self.ntfs_modified = Some(t);
-                    }
-                    if let Some(t) = ntfs.accessed_system_time()
-                        && (override_existing || self.ntfs_accessed.is_none())
-                    {
-                        self.ntfs_accessed = Some(t);
-                    }
-                    if let Some(t) = ntfs.created_system_time()
-                        && (override_existing || self.ntfs_created.is_none())
-                    {
-                        self.ntfs_created = Some(t);
-                    }
-                }
+                ExtraField::Ntfs(ntfs) => self.apply_ntfs_inner(ntfs, override_existing),
                 ExtraField::ExtendedTimestamp(ts) => {
-                    if let Some(t) = ts.modified_system_time()
-                        && (override_existing || self.ext_modified.is_none())
-                    {
-                        self.ext_modified = Some(t);
-                    }
-                    if let Some(t) = ts.accessed_system_time()
-                        && (override_existing || self.ext_accessed.is_none())
-                    {
-                        self.ext_accessed = Some(t);
-                    }
-                    if let Some(t) = ts.created_system_time()
-                        && (override_existing || self.ext_created.is_none())
-                    {
-                        self.ext_created = Some(t);
-                    }
+                    self.apply_extended_timestamp_inner(ts, override_existing)
                 }
                 _ => {}
             }

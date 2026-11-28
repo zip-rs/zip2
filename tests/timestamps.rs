@@ -543,3 +543,69 @@ fn stream_extract_prefers_central_timestamps_while_preserving_local_only_fields(
         UNIX_EPOCH + Duration::from_secs(u64::from(t_cre))
     );
 }
+
+#[test]
+fn extract_handles_large_local_extra_field_and_mod_only_dir_extended_timestamp() {
+    let dir_mod = 1_711_111_111u32;
+    let file_mod = 1_715_222_222u32;
+    let file_acc = 1_715_222_333u32;
+    let file_cre = 1_714_111_000u32;
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+
+    // Directory with mod-only ExtendedTimestamp (central flags have neither Accessed nor Created)
+    let dir_opts = FullFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .with_extended_timestamp(Some(dir_mod), None, None)
+        .unwrap();
+    writer.add_directory("padded_dir/", dir_opts).unwrap();
+
+    // File with ~60 KiB custom extra field padding followed by ExtendedTimestamp (mod+acc+cre)
+    let mut file_opts = FullFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .with_extended_timestamp(Some(file_mod), Some(file_acc), Some(file_cre))
+        .unwrap();
+    let padding = vec![0xABu8; 60 * 1024];
+    file_opts.add_extra_field(0x9999, &padding, false).unwrap();
+    writer
+        .start_file("padded_dir/big_extra.txt", file_opts)
+        .unwrap();
+    writer.write_all(b"padded extra").unwrap();
+
+    let zip_bytes = writer.finish().unwrap().into_inner();
+
+    let verify_extracted = |dest: &std::path::Path| {
+        let dir_meta = fs::metadata(dest.join("padded_dir")).unwrap();
+        assert_eq!(
+            dir_meta.modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(u64::from(dir_mod))
+        );
+        let file_meta = fs::metadata(dest.join("padded_dir/big_extra.txt")).unwrap();
+        assert_eq!(
+            file_meta.modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(u64::from(file_mod))
+        );
+        assert_eq!(
+            file_meta.accessed().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(u64::from(file_acc))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            file_meta.created().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(u64::from(file_cre))
+        );
+    };
+
+    let seq_dest = TempDir::with_prefix("ts_padded_seq").unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+    archive.extract(seq_dest.path()).unwrap();
+    verify_extracted(seq_dest.path());
+
+    #[cfg(feature = "rayon")]
+    {
+        let par_dest = TempDir::with_prefix("ts_padded_par").unwrap();
+        let mut par_archive = ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+        par_archive.par_extract(par_dest.path()).unwrap();
+        verify_extracted(par_dest.path());
+    }
+}

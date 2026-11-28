@@ -237,6 +237,15 @@ impl ExtendedTimestamp {
         self.created
     }
 
+    /// Returns `true` if the flags byte indicates local-header-only access or creation
+    /// timestamps that are omitted from the central directory representation.
+    #[inline]
+    pub(crate) const fn has_local_only_timestamps(&self) -> bool {
+        (self.flags
+            & (ExtendedTimestampFlags::Accessed as u8 | ExtendedTimestampFlags::Created as u8))
+            != 0
+    }
+
     /// Returns the last modification timestamp as a [`SystemTime`], if defined and
     /// representable on the current platform.
     #[must_use]
@@ -660,6 +669,27 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let ts = ExtendedTimestamp::new(Some(0), Some(1_715_000_001), Some(u32::MAX));
+        assert!(ts.has_local_only_timestamps());
+        assert!(!ExtendedTimestamp::from_mod_time(1_715_000_001).has_local_only_timestamps());
+        assert!(
+            ExtendedTimestamp::new(Some(1_715_000_001), Some(1_715_000_002), None)
+                .has_local_only_timestamps()
+        );
+        assert!(
+            ExtendedTimestamp::new(Some(1_715_000_001), None, Some(1_715_000_003))
+                .has_local_only_timestamps()
+        );
+        // Central-directory header with flags = 0b111 preserves local-only indicator even though
+        // central payload only carries mod_time.
+        let mut central_bytes = Vec::new();
+        ts.write(&mut central_bytes, false).unwrap();
+        let central_parsed = ExtendedTimestamp::try_from_reader(
+            &mut std::io::Cursor::new(&central_bytes[4..]),
+            (central_bytes.len() - 4) as u16,
+            false,
+        )
+        .unwrap();
+        assert!(central_parsed.has_local_only_timestamps());
         assert_eq!(ts.modified_system_time(), Some(UNIX_EPOCH));
         assert_eq!(
             ts.accessed_system_time(),

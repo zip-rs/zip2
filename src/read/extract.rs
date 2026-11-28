@@ -1456,6 +1456,11 @@ pub(crate) fn set_entry_times_beneath(
             // Never set timestamps on symlinks, FIFOs, devices, or mismatched entry types.
             return Ok(());
         }
+        if !expect_dir && st.st_nlink > 1 {
+            // Never alter timestamps on hard-linked files (guards against concurrent hard-link
+            // swaps targeting files outside `dest`).
+            return Ok(());
+        }
         let file = std::fs::File::from(fd);
         ignore_unsupported_time_error(file.set_times(file_times))
     }
@@ -1489,6 +1494,11 @@ pub(crate) fn set_entry_times_beneath(
         }
         let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if is_dir != expect_dir {
+            return Ok(());
+        }
+        if !expect_dir && info.nNumberOfLinks > 1 {
+            // Never alter timestamps on hard-linked files (guards against concurrent hard-link
+            // swaps targeting files outside `dest`).
             return Ok(());
         }
         ignore_unsupported_time_error(handle.set_times(file_times))
@@ -2320,7 +2330,7 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         for i in 0..self.len() {
             let entry_timestamps = if preserve_timestamps {
-                let (_, data) = self
+                let (file_name_raw, data) = self
                     .shared
                     .files
                     .get_index(i)
@@ -2328,16 +2338,17 @@ impl<R: Read + Seek> ZipArchive<R> {
                 if data.is_symlink() {
                     crate::extra_fields::EntryTimestamps::default()
                 } else {
-                    let local_extra = if data.has_complete_ntfs_timestamps() {
-                        Vec::new()
-                    } else {
-                        data.read_local_timestamp_extra_fields(&mut self.reader)?
-                    };
-                    crate::extra_fields::EntryTimestamps::resolve(
-                        &data.extra_fields.inner,
-                        Some(&local_extra),
-                        data.last_modified_time,
-                    )
+                    let mut acc = crate::extra_fields::TimestampAccumulator::default();
+                    acc.apply_extra_fields(&data.extra_fields.inner);
+                    if data.needs_local_timestamp_extra_fields(data.is_dir(file_name_raw)) {
+                        data.apply_local_timestamp_extra_fields(
+                            &mut self.reader,
+                            &mut extract_buf,
+                            &mut acc,
+                        )?;
+                    }
+                    acc.apply_dos(data.last_modified_time);
+                    acc.resolve()
                 }
             } else {
                 crate::extra_fields::EntryTimestamps::default()
@@ -2764,16 +2775,18 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                     make_writable_dir_all(&outpath, Some(directory.as_ref()))?;
                 }
                 if preserve_timestamps && outpath != directory {
-                    let local_extra = if data.has_complete_ntfs_timestamps() {
-                        Vec::new()
-                    } else {
-                        data.read_local_timestamp_extra_fields(&mut self.reader)?
-                    };
-                    let timestamps = crate::extra_fields::EntryTimestamps::resolve(
-                        &data.extra_fields.inner,
-                        Some(&local_extra),
-                        data.last_modified_time,
-                    );
+                    let mut acc = crate::extra_fields::TimestampAccumulator::default();
+                    acc.apply_extra_fields(&data.extra_fields.inner);
+                    if data.needs_local_timestamp_extra_fields(true) {
+                        let mut stack_scratch = [0u8; 512];
+                        data.apply_local_timestamp_extra_fields(
+                            &mut self.reader,
+                            &mut stack_scratch,
+                            &mut acc,
+                        )?;
+                    }
+                    acc.apply_dos(data.last_modified_time);
+                    let timestamps = acc.resolve();
                     let key = normalized_path_key(&outpath);
                     if !timestamps.is_empty() {
                         dir_timestamps.insert(key, (outpath.clone(), timestamps));
@@ -2829,16 +2842,17 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                                 .files
                                 .get_index(idx)
                                 .ok_or(ZipError::FileNotFound)?;
-                            let local_extra = if data.has_complete_ntfs_timestamps() {
-                                Vec::new()
-                            } else {
-                                data.read_local_timestamp_extra_fields(&mut archive.reader)?
-                            };
-                            crate::extra_fields::EntryTimestamps::resolve(
-                                &data.extra_fields.inner,
-                                Some(&local_extra),
-                                data.last_modified_time,
-                            )
+                            let mut acc = crate::extra_fields::TimestampAccumulator::default();
+                            acc.apply_extra_fields(&data.extra_fields.inner);
+                            if data.needs_local_timestamp_extra_fields(false) {
+                                data.apply_local_timestamp_extra_fields(
+                                    &mut archive.reader,
+                                    buf,
+                                    &mut acc,
+                                )?;
+                            }
+                            acc.apply_dos(data.last_modified_time);
+                            acc.resolve()
                         } else {
                             crate::extra_fields::EntryTimestamps::default()
                         };
@@ -3370,6 +3384,20 @@ mod tests {
                 "set_dir_times_beneath must not follow a junction to alter outside directory timestamps"
             );
         }
+
+        // 4. Must NOT alter timestamps on a hard-linked file pointing outside `dest`.
+        let victim = root.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let victim_before = victim.metadata().unwrap().modified().unwrap();
+        let hard_link = dest.join("hard_linked.txt");
+        if std::fs::hard_link(&victim, &hard_link).is_ok() {
+            super::set_entry_times_beneath(&dest, &hard_link, &ts, false).unwrap();
+            assert_eq!(
+                victim.metadata().unwrap().modified().unwrap(),
+                victim_before,
+                "set_entry_times_beneath must not alter timestamps through a hard link"
+            );
+        }
     }
 }
 
@@ -3545,5 +3573,19 @@ mod unix_tests {
             outside_before,
             "set_dir_times_beneath must not follow a symlink to alter outside directory timestamps"
         );
+
+        // 4. Must NOT alter timestamps on a hard-linked file pointing outside `dest`.
+        let victim = root.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let victim_before = victim.metadata().unwrap().modified().unwrap();
+        let hard_link = dest.join("hard_linked.txt");
+        if std::fs::hard_link(&victim, &hard_link).is_ok() {
+            super::set_entry_times_beneath(&dest, &hard_link, &ts, false).unwrap();
+            assert_eq!(
+                victim.metadata().unwrap().modified().unwrap(),
+                victim_before,
+                "set_entry_times_beneath must not alter timestamps through a hard link"
+            );
+        }
     }
 }

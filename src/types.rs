@@ -238,15 +238,50 @@ impl ZipFileData {
         })
     }
 
+    /// Returns `true` if reading the local file header's extra fields may supply higher-precision
+    /// or local-only timestamps (`ac_time`/`cr_time`) beyond what the central directory carries.
+    ///
+    /// * Skipped whenever the central directory already carries complete NTFS (`0x000A`) times.
+    /// * For directory entries whose central directory carries a modification-only Extended
+    ///   Timestamp (`0x5455`, with neither `Accessed` nor `Created` flag bits set) and no partial
+    ///   NTFS record, avoids an extra local-header seek during parallel extraction.
+    pub(crate) fn needs_local_timestamp_extra_fields(&self, is_dir: bool) -> bool {
+        if self.has_complete_ntfs_timestamps() {
+            return false;
+        }
+        if is_dir {
+            let mut has_mod_only_ext = false;
+            let mut has_any_ntfs = false;
+            for ef in &self.extra_fields.inner {
+                match ef {
+                    ExtraField::ExtendedTimestamp(ts)
+                        if ts.mod_time().is_some() && !ts.has_local_only_timestamps() =>
+                    {
+                        has_mod_only_ext = true;
+                    }
+                    ExtraField::Ntfs(_) => has_any_ntfs = true,
+                    _ => {}
+                }
+            }
+            if has_mod_only_ext && !has_any_ntfs {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Reads NTFS (`0x000A`) and Extended Timestamp (`0x5455`) extra fields from the entry's
-    /// local file header, caching `self.data_start` as a side effect.
+    /// local file header directly into `acc`, reusing `scratch` (zero heap allocation whenever
+    /// `scratch.len() >= extra_field_length`) and caching `self.data_start` as a side effect.
     ///
     /// Malformed or unrelated local extra fields are skipped so extraction continues using
     /// central-directory metadata unless strict header consistency checking is enabled.
-    pub(crate) fn read_local_timestamp_extra_fields<R: Read + Seek + ?Sized>(
+    pub(crate) fn apply_local_timestamp_extra_fields<R: Read + Seek + ?Sized>(
         &self,
         reader: &mut R,
-    ) -> ZipResult<Vec<ExtraField>> {
+        scratch: &mut [u8],
+        acc: &mut crate::extra_fields::TimestampAccumulator,
+    ) -> ZipResult<()> {
         reader.seek(SeekFrom::Start(self.header_start))?;
         let block = ZipLocalEntryBlock::parse(reader)?;
 
@@ -261,15 +296,21 @@ impl ZipFileData {
             )))?;
         let _ = self.data_start.set(data_start);
 
-        if block.extra_field_length == 0 {
-            return Ok(Vec::new());
+        let extra_len = usize::from(block.extra_field_length);
+        if extra_len == 0 {
+            return Ok(());
         }
 
         reader.seek(SeekFrom::Current(i64::from(block.file_name_length)))?;
-        let mut extra_buf = vec![0u8; usize::from(block.extra_field_length)];
-        reader.read_exact(&mut extra_buf)?;
+        let mut fallback_buf;
+        let extra_buf: &mut [u8] = if let Some(slice) = scratch.get_mut(..extra_len) {
+            slice
+        } else {
+            fallback_buf = vec![0u8; extra_len];
+            &mut fallback_buf
+        };
+        reader.read_exact(extra_buf)?;
 
-        let mut fields = Vec::new();
         let mut pos = 0usize;
         while pos + 4 <= extra_buf.len() {
             let header_id = u16::from_le_bytes([extra_buf[pos], extra_buf[pos + 1]]);
@@ -286,7 +327,7 @@ impl ZipFileData {
                     &mut std::io::Cursor::new(payload),
                     field_len,
                 ) {
-                    fields.push(ExtraField::Ntfs(ntfs));
+                    acc.apply_ntfs(&ntfs);
                 }
             } else if header_id == crate::extra_fields::UsedExtraField::ExtendedTimestamp.as_u16()
                 && let Ok(ts) = crate::extra_fields::ExtendedTimestamp::try_from_reader(
@@ -295,11 +336,11 @@ impl ZipFileData {
                     true,
                 )
             {
-                fields.push(ExtraField::ExtendedTimestamp(ts));
+                acc.apply_extended_timestamp(&ts);
             }
             pos = payload_end;
         }
-        Ok(fields)
+        Ok(())
     }
 
     pub(crate) fn find_content<'a, R: Read + Seek + ?Sized>(
