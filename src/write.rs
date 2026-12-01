@@ -1773,11 +1773,13 @@ impl<W: Write + Seek> ZipWriter<W> {
 
         let mut version_needed = u16::from(MIN_VERSION);
         let central_start = writer.stream_position()?;
+        // Sum the header sizes instead of asking for the stream position, which would flush the
+        // buffer before the footer.
+        let mut central_size = 0u64;
         for (filename_raw, file) in &mut self.files {
-            file.write_central_directory_header(&mut writer, filename_raw)?;
+            central_size += file.write_central_directory_header(&mut writer, filename_raw)? as u64;
             version_needed = version_needed.max(file.version_needed());
         }
-        let central_size = writer.stream_position()? - central_start;
         let is64 = self.files.len() > ZIP64_ENTRY_THR
             || central_size.max(central_start) > ZIP64_BYTES_THR
             || self.zip64_extensible_data_sector.is_some();
@@ -3165,7 +3167,7 @@ impl ZipFileData {
         &mut self,
         writer: &mut T,
         file_name_raw: &[u8],
-    ) -> ZipResult<()> {
+    ) -> ZipResult<usize> {
         // Rebuild the ZIP64 extra field from the entry's current sizes and offset so it carries
         // exactly the values the central header marks with the 0xFFFFFFFF sentinel (APPNOTE
         // 4.5.3), and nothing more. The previous code edited an existing field in place and set
@@ -3268,7 +3270,7 @@ impl ZipFileData {
         }
         // file comment
         writer.write_all(self.file_comment_raw())?;
-        Ok(())
+        Ok(header_size)
     }
 
     pub(crate) fn write_local_header<T: Write>(
