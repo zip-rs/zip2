@@ -4,51 +4,15 @@ use crate::format::magic::Magic;
 use crate::result::{ZipError, ZipResult, invalid};
 
 use core::any::type_name;
-use core::mem;
-use core::slice;
 use std::io::{self, Read, Write};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
-/// # Safety
-///
-/// - No padding/uninit bytes
-/// - All bytes patterns must be valid
-/// - No cell, pointers
-///
-/// See `bytemuck::Pod` for more details.
-pub(crate) unsafe trait Pod: Copy + 'static {
-    #[inline]
-    fn zeroed() -> Self {
-        unsafe { mem::zeroed() }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        unsafe {
-            slice::from_raw_parts(
-                std::ptr::from_ref::<Self>(self).cast::<u8>(),
-                mem::size_of::<Self>(),
-            )
-        }
-    }
-
-    #[inline]
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            slice::from_raw_parts_mut(
-                std::ptr::from_mut::<Self>(self).cast::<u8>(),
-                mem::size_of::<Self>(),
-            )
-        }
-    }
-}
-
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, Immutable)]
 #[repr(C, packed)]
 struct BlockWithMagic<T: FixedSizeBlock> {
     magic: Magic,
     inner: T,
 }
-unsafe impl<T: FixedSizeBlock> Pod for BlockWithMagic<T> {}
 
 impl<T: FixedSizeBlock> BlockWithMagic<T> {
     fn to_le(mut self) -> Self {
@@ -58,7 +22,7 @@ impl<T: FixedSizeBlock> BlockWithMagic<T> {
     }
 }
 
-pub(crate) trait FixedSizeBlock: Pod {
+pub(crate) trait FixedSizeBlock: FromBytes + IntoBytes + Immutable + Copy + 'static {
     const MAGIC: Magic;
 
     const WRONG_MAGIC_ERROR: ZipError;
@@ -67,8 +31,8 @@ pub(crate) trait FixedSizeBlock: Pod {
     fn from_le(self) -> Self;
 
     fn parse<R: Read + ?Sized>(reader: &mut R) -> ZipResult<Self> {
-        let mut block_with_magic = BlockWithMagic::zeroed();
-        if let Err(e) = reader.read_exact(block_with_magic.as_bytes_mut()) {
+        let mut block_with_magic = BlockWithMagic::<Self>::new_zeroed();
+        if let Err(e) = reader.read_exact(block_with_magic.as_mut_bytes()) {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 return Err(invalid!("Unexpected end of {}", type_name::<Self>()));
             }
@@ -145,7 +109,7 @@ macro_rules! to_and_from_le {
     };
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, FromBytes, IntoBytes, Immutable)]
 #[repr(packed, C)]
 #[allow(missing_docs)]
 pub struct ZipCentralEntryBlock {
@@ -166,8 +130,6 @@ pub struct ZipCentralEntryBlock {
     pub external_file_attributes: u32,
     pub offset: u32,
 }
-
-unsafe impl Pod for ZipCentralEntryBlock {}
 
 impl ZipCentralEntryBlock {
     /// Parses the 46-byte fixed central-directory header, including its signature.
@@ -224,7 +186,7 @@ pub(crate) trait ZipEntryBlock {
     fn get_header_start(&self) -> Option<u32>;
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, FromBytes, IntoBytes, Immutable)]
 #[repr(packed, C)]
 #[allow(missing_docs)]
 pub struct ZipLocalEntryBlock {
@@ -239,8 +201,6 @@ pub struct ZipLocalEntryBlock {
     pub file_name_length: u16,
     pub extra_field_length: u16,
 }
-
-unsafe impl Pod for ZipLocalEntryBlock {}
 
 impl ZipLocalEntryBlock {
     /// Parses the 30-byte fixed local-file header, including its signature.
@@ -285,7 +245,7 @@ impl FixedSizeBlock for ZipLocalEntryBlock {
     ];
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, FromBytes, IntoBytes, Immutable)]
 #[repr(packed, C)]
 #[allow(missing_docs)]
 pub struct Zip32CDEBlock {
@@ -297,8 +257,6 @@ pub struct Zip32CDEBlock {
     pub central_directory_offset: u32,
     pub zip_file_comment_length: u16,
 }
-
-unsafe impl Pod for Zip32CDEBlock {}
 
 impl FixedSizeBlock for Zip32CDEBlock {
     const MAGIC: Magic = Magic::CENTRAL_DIRECTORY_END_SIGNATURE;
@@ -407,7 +365,7 @@ impl Zip32CentralDirectoryEnd {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, Immutable)]
 #[repr(packed, C)]
 #[allow(missing_docs)]
 pub struct Zip64CDELocatorBlock {
@@ -415,8 +373,6 @@ pub struct Zip64CDELocatorBlock {
     pub end_of_central_directory_offset: u64,
     pub number_of_disks: u32,
 }
-
-unsafe impl Pod for Zip64CDELocatorBlock {}
 
 impl FixedSizeBlock for Zip64CDELocatorBlock {
     const MAGIC: Magic = Magic::ZIP64_CENTRAL_DIRECTORY_END_LOCATOR_SIGNATURE;
@@ -476,7 +432,7 @@ impl Zip64CentralDirectoryEndLocator {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, Immutable)]
 #[repr(packed, C)]
 #[allow(missing_docs)]
 pub struct Zip64CDEBlock {
@@ -490,8 +446,6 @@ pub struct Zip64CDEBlock {
     pub central_directory_size: u64,
     pub central_directory_offset: u64,
 }
-
-unsafe impl Pod for Zip64CDEBlock {}
 
 impl FixedSizeBlock for Zip64CDEBlock {
     const MAGIC: Magic = Magic::ZIP64_CENTRAL_DIRECTORY_END_SIGNATURE;
@@ -684,20 +638,22 @@ impl CentralDirectoryEndInfo {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use zerocopy::{FromBytes, Immutable, IntoBytes};
 
     use crate::{
-        format::blocks::{FixedSizeBlock, Pod},
+        format::blocks::{
+            FixedSizeBlock, Zip32CDEBlock, Zip64CDEBlock, Zip64CDELocatorBlock,
+            ZipCentralEntryBlock, ZipLocalEntryBlock,
+        },
         format::magic::Magic,
         result::{ZipError, invalid},
     };
 
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, FromBytes, IntoBytes, Immutable)]
     #[repr(packed, C)]
     pub struct TestBlock {
         pub file_name_length: u16,
     }
-
-    unsafe impl Pod for TestBlock {}
 
     impl FixedSizeBlock for TestBlock {
         const MAGIC: Magic = Magic::literal(0x01111);
@@ -725,5 +681,137 @@ mod tests {
         use super::Zip64CentralDirectoryEnd;
         assert_eq!(Zip64CentralDirectoryEnd::MIN_SIZE, 44);
         assert_eq!(Zip64CentralDirectoryEnd::MIN_FULL_SIZE, 52);
+    }
+
+    /// `signature`, followed by `len` distinct bytes.
+    ///
+    /// The blocks below hold the same bytes in their fields, so a field with the wrong offset,
+    /// width or byte order changes the result.
+    fn encoded(signature: [u8; 4], len: u8) -> Vec<u8> {
+        signature.into_iter().chain(1..=len).collect()
+    }
+
+    fn write_to_vec<T: FixedSizeBlock>(block: T) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        block.write(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn check_encoding<T: FixedSizeBlock>(block: T, expected: &[u8]) {
+        assert_eq!(expected.len(), size_of::<Magic>() + size_of::<T>());
+        assert_eq!(write_to_vec(block), expected);
+
+        // Parsing is the inverse of writing, and leaves what follows the block unread.
+        let mut reader = Cursor::new([expected, b"rest"].concat());
+        let parsed = T::parse(&mut reader).unwrap();
+        assert_eq!(reader.position(), expected.len() as u64);
+        assert_eq!(write_to_vec(parsed), expected);
+
+        // A truncated block is rejected wherever the cut is.
+        for len in 0..expected.len() {
+            let error = T::parse(&mut &expected[..len]).err().unwrap();
+            assert!(
+                matches!(&error, ZipError::InvalidArchive(m) if m.starts_with("Unexpected end of ")),
+                "{len} bytes: {error:?}"
+            );
+        }
+
+        // So is a block with a different signature.
+        for index in 0..size_of::<Magic>() {
+            let mut bytes = expected.to_vec();
+            bytes[index] ^= 0xff;
+            let error = T::parse(&mut bytes.as_slice()).err().unwrap();
+            assert_eq!(error.to_string(), T::WRONG_MAGIC_ERROR.to_string());
+        }
+    }
+
+    #[test]
+    fn central_entry_block_encoding() {
+        check_encoding(
+            ZipCentralEntryBlock {
+                version_made_by: 0x0201,
+                version_to_extract: 0x0403,
+                flags: 0x0605,
+                compression_method: 0x0807,
+                last_mod_time: 0x0a09,
+                last_mod_date: 0x0c0b,
+                crc32: 0x100f_0e0d,
+                compressed_size: 0x1413_1211,
+                uncompressed_size: 0x1817_1615,
+                file_name_length: 0x1a19,
+                extra_field_length: 0x1c1b,
+                file_comment_length: 0x1e1d,
+                disk_number: 0x201f,
+                internal_file_attributes: 0x2221,
+                external_file_attributes: 0x2625_2423,
+                offset: 0x2a29_2827,
+            },
+            &encoded(*b"PK\x01\x02", 42),
+        );
+    }
+
+    #[test]
+    fn local_entry_block_encoding() {
+        check_encoding(
+            ZipLocalEntryBlock {
+                version_made_by: 0x0201,
+                flags: 0x0403,
+                compression_method: 0x0605,
+                last_mod_time: 0x0807,
+                last_mod_date: 0x0a09,
+                crc32: 0x0e0d_0c0b,
+                compressed_size: 0x1211_100f,
+                uncompressed_size: 0x1615_1413,
+                file_name_length: 0x1817,
+                extra_field_length: 0x1a19,
+            },
+            &encoded(*b"PK\x03\x04", 26),
+        );
+    }
+
+    #[test]
+    fn zip32_cde_block_encoding() {
+        check_encoding(
+            Zip32CDEBlock {
+                disk_number: 0x0201,
+                disk_with_central_directory: 0x0403,
+                number_of_files_on_this_disk: 0x0605,
+                number_of_files: 0x0807,
+                central_directory_size: 0x0c0b_0a09,
+                central_directory_offset: 0x100f_0e0d,
+                zip_file_comment_length: 0x1211,
+            },
+            &encoded(*b"PK\x05\x06", 18),
+        );
+    }
+
+    #[test]
+    fn zip64_cde_locator_block_encoding() {
+        check_encoding(
+            Zip64CDELocatorBlock {
+                disk_with_central_directory: 0x0403_0201,
+                end_of_central_directory_offset: 0x0c0b_0a09_0807_0605,
+                number_of_disks: 0x100f_0e0d,
+            },
+            &encoded(*b"PK\x06\x07", 16),
+        );
+    }
+
+    #[test]
+    fn zip64_cde_block_encoding() {
+        check_encoding(
+            Zip64CDEBlock {
+                record_size: 0x0807_0605_0403_0201,
+                version_made_by: 0x0a09,
+                version_needed_to_extract: 0x0c0b,
+                disk_number: 0x100f_0e0d,
+                disk_with_central_directory: 0x1413_1211,
+                number_of_files_on_this_disk: 0x1c1b_1a19_1817_1615,
+                number_of_files: 0x2423_2221_201f_1e1d,
+                central_directory_size: 0x2c2b_2a29_2827_2625,
+                central_directory_offset: 0x3433_3231_302f_2e2d,
+            },
+            &encoded(*b"PK\x06\x06", 52),
+        );
     }
 }

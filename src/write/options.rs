@@ -174,8 +174,9 @@ impl ExtendedFileOptions {
     /// written to (local and central, or central only).
     pub(crate) fn extra_field_parses(header_id: u16, data: &[u8], central_only: bool) -> bool {
         use crate::extra_fields::{ExtraField, UsedExtraField};
-        use crate::format::blocks::{Pod, ZipLocalEntryBlock};
+        use crate::format::blocks::ZipLocalEntryBlock;
         use std::io::Cursor;
+        use zerocopy::FromZeros;
 
         if header_id == UsedExtraField::Zip64ExtendedInfo.as_u16() {
             return false;
@@ -187,7 +188,7 @@ impl ExtendedFileOptions {
         serialized.extend_from_slice(&header_id.to_le_bytes());
         serialized.extend_from_slice(&size.to_le_bytes());
         serialized.extend_from_slice(data);
-        let block = ZipLocalEntryBlock::zeroed();
+        let block = ZipLocalEntryBlock::new_zeroed();
         if ExtraField::parse(&mut Cursor::new(&serialized), &block, false).is_err() {
             return false;
         }

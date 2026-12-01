@@ -1,8 +1,12 @@
 //! "Magic" header values used in the zip spec to locate metadata records.
 
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
 /// These values currently always take up a fixed four bytes, so we can parse and wrap them in this
 /// struct to enforce some small amount of type safety.
-#[derive(Copy, Clone, Debug, PartialOrd, Ord, PartialEq, Eq, Hash)]
+#[derive(
+    Copy, Clone, Debug, PartialOrd, Ord, PartialEq, Eq, Hash, FromBytes, IntoBytes, Immutable,
+)]
 #[repr(transparent)]
 pub struct Magic(u32);
 

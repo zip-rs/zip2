@@ -3,8 +3,8 @@
 use crate::ZipReadOptions;
 use crate::extra_fields::ExtraFields;
 use crate::format::blocks::{
-    FixedSizeBlock, Pod, Zip32CDEBlock, Zip32CentralDirectoryEnd, Zip64CDEBlock,
-    Zip64CDELocatorBlock, ZipCentralEntryBlock, ZipLocalEntryBlock,
+    FixedSizeBlock, Zip32CDEBlock, Zip32CentralDirectoryEnd, Zip64CDEBlock, Zip64CDELocatorBlock,
+    ZipCentralEntryBlock, ZipLocalEntryBlock,
 };
 use crate::format::magic::Magic;
 use crate::read::extract::{MAX_SYMLINK_TARGET_LEN, make_symlink_as_file};
@@ -14,6 +14,7 @@ use crate::read::{
     central_header_to_zip_file_inner,
 };
 use crate::result::{ZipError, invalid};
+use zerocopy::{FromZeros, IntoBytes};
 
 use crate::read::stream::ReadFromStreamResult::{
     CentralDirectoryHeader, EndOfCentralDirectory, File,
@@ -944,8 +945,8 @@ fn read_zipfile_from_stream_with_options_internal<'a, R: Read>(
         _ => return Err(ZipLocalEntryBlock::WRONG_MAGIC_ERROR),
     }
 
-    let mut block = ZipLocalEntryBlock::zeroed();
-    reader.read_exact(block.as_bytes_mut())?;
+    let mut block = ZipLocalEntryBlock::new_zeroed();
+    reader.read_exact(block.as_mut_bytes())?;
 
     let block = block.from_le();
     // parse file_name_raw

@@ -40,6 +40,7 @@ ppmd-rust = { version = "1.5", optional = true }
 pbkdf2 = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
 zeroize = { version = "1.9", features = ["derive"] }
+zerocopy = { version = "0.8.66", default-features = false, features = ["derive"] }
 zstd = { version = "^0.14.4", optional = true, default-features = false }
 zopfli = { version = "^0.8.3", optional = true }
 deflate64 = { version = "^0.1.10", optional = true }

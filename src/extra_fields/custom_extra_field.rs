@@ -103,8 +103,9 @@ impl CustomExtraField {
 impl arbitrary::Arbitrary<'_> for CustomExtraField {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         use crate::ExtraField;
-        use crate::format::blocks::{Pod, ZipLocalEntryBlock};
+        use crate::format::blocks::ZipLocalEntryBlock;
         use std::io::Cursor;
+        use zerocopy::FromZeros;
         let extra_field = CustomExtraField {
             central_only: u.arbitrary()?,
             central_data: None,
@@ -118,7 +119,7 @@ impl arbitrary::Arbitrary<'_> for CustomExtraField {
         {
             return Err(arbitrary::Error::IncorrectFormat);
         }
-        let block = ZipLocalEntryBlock::zeroed();
+        let block = ZipLocalEntryBlock::new_zeroed();
         if ExtraField::parse(&mut Cursor::new(&serialized_extra_field), &block, true).is_err() {
             Err(arbitrary::Error::IncorrectFormat)
         } else {
