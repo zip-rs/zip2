@@ -1768,12 +1768,13 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     fn write_central_and_footer(&mut self) -> Result<(u64, bool), ZipError> {
-        let writer = self.inner.try_inner_mut()?;
+        // Buffer the many small writes of the central directory and footer.
+        let mut writer = io::BufWriter::new(self.inner.try_inner_mut()?);
 
         let mut version_needed = u16::from(MIN_VERSION);
         let central_start = writer.stream_position()?;
         for (filename_raw, file) in &mut self.files {
-            file.write_central_directory_header(writer, filename_raw)?;
+            file.write_central_directory_header(&mut writer, filename_raw)?;
             version_needed = version_needed.max(file.version_needed());
         }
         let central_size = writer.stream_position()? - central_start;
@@ -1801,7 +1802,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 zip64_extensible_data_sector,
             };
 
-            zip64_footer.write(writer)?;
+            zip64_footer.write(&mut writer)?;
 
             let zip64_footer = Zip64CentralDirectoryEndLocator {
                 disk_with_central_directory: 0,
@@ -1809,7 +1810,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 number_of_disks: 1,
             };
 
-            zip64_footer.write(writer)?;
+            zip64_footer.write(&mut writer)?;
         }
 
         let central_directory_size = if is64 {
@@ -1828,7 +1829,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             central_directory_size,
             central_directory_offset: central_start.min(ZIP64_BYTES_THR) as u32,
         };
-        footer.write(writer)?;
+        footer.write(&mut writer)?;
+        writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
         Ok((central_start, is64))
     }
 
