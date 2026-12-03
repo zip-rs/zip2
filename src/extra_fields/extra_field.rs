@@ -180,7 +180,9 @@ impl ExtraField {
                     let mut buf = vec![0u8; len as usize];
                     if let Err(e) = reader.read_exact(&mut buf) {
                         if e.kind() == ErrorKind::UnexpectedEof {
-                            return Err(invalid!("Extra field content truncated"));
+                            // Declared length overruns the remaining extra data. Stop
+                            // parsing and keep the entry, as for a truncated unrecognized id.
+                            return Ok(None);
                         }
                         return Err(e.into());
                     }
@@ -441,5 +443,20 @@ mod tests {
             ExtraField::DataStreamAlignment(ref dsa)
                 if dsa.header_id() == 0xd935 && dsa.alignment() == 4 && dsa.pad_len() == 6
         ));
+    }
+
+    #[test]
+    fn overlong_unrecognized_extra_field_stops_parsing() {
+        // Complete custom field (id 0x1111, "ab"), then unrecognized id 0x9999
+        // whose declared length (0x0fff) overruns the remaining extra data.
+        let buff = [
+            0x11, 0x11, 0x02, 0x00, b'a', b'b', 0x99, 0x99, 0xff, 0x0f, b'c', b'd',
+        ];
+        let extra_fields = ExtraFields::parse(&buff[..], &PlaceHolderBlock, false).unwrap();
+        assert_eq!(extra_fields.inner.len(), 1);
+        assert_eq!(
+            extra_fields.inner[0],
+            ExtraField::Custom(CustomExtraField::new(false, 0x1111, Box::from(&b"ab"[..])))
+        );
     }
 }
