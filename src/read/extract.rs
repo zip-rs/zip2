@@ -795,7 +795,9 @@ fn delete_by_handle(file: std::fs::File) -> std::io::Result<()> {
     let success = if ex_success != 0 {
         ex_success
     } else {
-        let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let mut disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: true.into(),
+        };
         unsafe {
             SetFileInformationByHandle(
                 handle,

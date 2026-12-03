@@ -239,7 +239,9 @@ fn test_windows_delete_by_handle() {
     );
     assert!(info.nNumberOfLinks > 1);
 
-    let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let mut disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
     let res = unsafe {
         SetFileInformationByHandle(
             f.as_raw_handle() as _,
