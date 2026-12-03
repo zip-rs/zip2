@@ -529,7 +529,7 @@ impl<R: Read> ZipStreamReader<R> {
             >,
             file_timestamps: std::collections::BTreeMap<
                 PathBuf,
-                (PathBuf, crate::extra_fields::TimestampAccumulator, bool),
+                (PathBuf, crate::extra_fields::TimestampAccumulator),
             >,
             buf: Vec<u8>,
         }
@@ -594,8 +594,8 @@ impl<R: Read> ZipStreamReader<R> {
                     crate::read::extract::make_writable_dir_all(&outpath, Some(&self.outpath))?;
                     if self.preserve_timestamps && outpath != self.outpath {
                         let mut acc = crate::extra_fields::TimestampAccumulator::default();
-                        acc.apply_extra_fields(&file.data.extra_fields.inner);
-                        acc.apply_dos(file.last_modified());
+                        acc.apply_local_extra_fields(&file.data.extra_fields.inner);
+                        acc.apply_local_dos(file.last_modified());
                         let key = crate::read::extract::normalized_path_key(&outpath);
                         self.file_timestamps.remove(&key);
                         self.dir_timestamps.insert(key, (outpath, acc));
@@ -622,13 +622,11 @@ impl<R: Read> ZipStreamReader<R> {
                     }
                     if self.preserve_timestamps {
                         let mut acc = crate::extra_fields::TimestampAccumulator::default();
-                        acc.apply_extra_fields(&file.data.extra_fields.inner);
-                        acc.apply_dos(file.last_modified());
-                        let resolved = acc.resolve();
-                        crate::read::extract::apply_file_times_on_handle(&outfile, &resolved)?;
+                        acc.apply_local_extra_fields(&file.data.extra_fields.inner);
+                        acc.apply_local_dos(file.last_modified());
                         let key = crate::read::extract::normalized_path_key(&outpath);
                         self.dir_timestamps.remove(&key);
-                        self.file_timestamps.insert(key, (outpath, acc, false));
+                        self.file_timestamps.insert(key, (outpath, acc));
                     }
                 }
 
@@ -652,15 +650,9 @@ impl<R: Read> ZipStreamReader<R> {
                         if let Some((_, acc)) = self.dir_timestamps.get_mut(&key) {
                             acc.apply_central_extra_fields(&metadata.data.extra_fields.inner);
                             acc.apply_central_dos(metadata.last_modified());
-                        } else if let Some((_, acc, needs_update)) =
-                            self.file_timestamps.get_mut(&key)
-                        {
-                            let before = acc.resolve();
+                        } else if let Some((_, acc)) = self.file_timestamps.get_mut(&key) {
                             acc.apply_central_extra_fields(&metadata.data.extra_fields.inner);
                             acc.apply_central_dos(metadata.last_modified());
-                            if acc.resolve() != before {
-                                *needs_update = true;
-                            }
                         }
                     }
                 }
@@ -714,10 +706,10 @@ impl<R: Read> ZipStreamReader<R> {
                         .dir_timestamps
                         .insert(new_key.clone(), (outpath.clone(), acc));
                 }
-                if let Some((_, acc, needs_update)) = extractor.file_timestamps.remove(&old_key) {
+                if let Some((_, acc)) = extractor.file_timestamps.remove(&old_key) {
                     extractor
                         .file_timestamps
-                        .insert(new_key, (outpath.clone(), acc, needs_update));
+                        .insert(new_key, (outpath.clone(), acc));
                 }
                 *staged = outpath;
             }
@@ -783,9 +775,9 @@ impl<R: Read> ZipStreamReader<R> {
         }
 
         if preserve_timestamps {
-            for (_key, (path, acc, needs_update)) in extractor.file_timestamps {
-                if needs_update {
-                    let resolved = acc.resolve();
+            for (_key, (path, acc)) in extractor.file_timestamps {
+                let resolved = acc.resolve();
+                if !resolved.is_empty() {
                     crate::read::extract::set_entry_times_beneath(
                         &directory, &path, &resolved, false,
                     )?;

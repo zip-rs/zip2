@@ -238,36 +238,14 @@ impl ZipFileData {
         })
     }
 
-    /// Returns `true` if reading the local file header's extra fields may supply higher-precision
-    /// or local-only timestamps (`ac_time`/`cr_time`) beyond what the central directory carries.
+    /// Returns `true` if reading the local file header's extra fields may supply timestamp
+    /// fields omitted from the central directory (e.g. local-only `ExtendedTimestamp`
+    /// `ac_time`/`cr_time` or local NTFS timestamps).
     ///
-    /// * Skipped whenever the central directory already carries complete NTFS (`0x000A`) times.
-    /// * For directory entries whose central directory carries a modification-only Extended
-    ///   Timestamp (`0x5455`, with neither `Accessed` nor `Created` flag bits set) and no partial
-    ///   NTFS record, avoids an extra local-header seek during parallel extraction.
-    pub(crate) fn needs_local_timestamp_extra_fields(&self, is_dir: bool) -> bool {
-        if self.has_complete_ntfs_timestamps() {
-            return false;
-        }
-        if is_dir {
-            let mut has_mod_only_ext = false;
-            let mut has_any_ntfs = false;
-            for ef in &self.extra_fields.inner {
-                match ef {
-                    ExtraField::ExtendedTimestamp(ts)
-                        if ts.mod_time().is_some() && !ts.has_local_only_timestamps() =>
-                    {
-                        has_mod_only_ext = true;
-                    }
-                    ExtraField::Ntfs(_) => has_any_ntfs = true,
-                    _ => {}
-                }
-            }
-            if has_mod_only_ext && !has_any_ntfs {
-                return false;
-            }
-        }
-        true
+    /// Skipped whenever the central directory already carries complete NTFS (`0x000A`) times,
+    /// because central-directory NTFS fills all three fields (`modified`, `accessed`, `created`).
+    pub(crate) fn needs_local_timestamp_extra_fields(&self) -> bool {
+        !self.has_complete_ntfs_timestamps()
     }
 
     /// Reads NTFS (`0x000A`) and Extended Timestamp (`0x5455`) extra fields from the entry's
@@ -327,7 +305,7 @@ impl ZipFileData {
                     &mut std::io::Cursor::new(payload),
                     field_len,
                 ) {
-                    acc.apply_ntfs(&ntfs);
+                    acc.apply_local_ntfs(&ntfs);
                 }
             } else if header_id == crate::extra_fields::UsedExtraField::ExtendedTimestamp.as_u16()
                 && let Ok(ts) = crate::extra_fields::ExtendedTimestamp::try_from_reader(
@@ -336,7 +314,7 @@ impl ZipFileData {
                     true,
                 )
             {
-                acc.apply_extended_timestamp(&ts);
+                acc.apply_local_extended_timestamp(&ts);
             }
             pos = payload_end;
         }

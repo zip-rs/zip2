@@ -43,11 +43,11 @@ impl EntryTimestamps {
     }
 
     /// Resolves timestamps from central-directory extra fields, optional local-header extra
-    /// fields, and the MS-DOS header timestamp using deterministic precedence:
+    /// fields, and the MS-DOS header timestamp using deterministic per-field precedence:
     ///
-    /// 1. NTFS (`0x000A`, 100-ns precision) per field when non-zero.
-    /// 2. Extended Timestamp (`0x5455`, 1-second UTC) per field.
-    /// 3. MS-DOS `DateTime` (2-second UTC) for `modified`.
+    /// 1. Central-directory extra fields (`Ntfs` > `ExtendedTimestamp`, first-wins per field).
+    /// 2. Local-header extra fields (`Ntfs` > `ExtendedTimestamp`, first-wins per field).
+    /// 3. Central-directory MS-DOS `DateTime` (2-second UTC) for `modified`.
     #[cfg(test)]
     pub(crate) fn resolve(
         central_extra_fields: &[ExtraField],
@@ -55,11 +55,11 @@ impl EntryTimestamps {
         dos_modified: Option<crate::DateTime>,
     ) -> Self {
         let mut acc = TimestampAccumulator::default();
-        acc.apply_extra_fields(central_extra_fields);
+        acc.apply_central_extra_fields(central_extra_fields);
         if let Some(local) = local_extra_fields {
-            acc.apply_extra_fields(local);
+            acc.apply_local_extra_fields(local);
         }
-        acc.apply_dos(dos_modified);
+        acc.apply_central_dos(dos_modified);
         acc.resolve()
     }
 
@@ -86,117 +86,142 @@ impl EntryTimestamps {
     }
 }
 
-/// Incrementally collects timestamp candidates from local and central headers while preserving
-/// per-field precision precedence (`Ntfs` > `ExtendedTimestamp` > MS-DOS `DateTime`).
+/// Single-header timestamp candidates (`Ntfs` > `ExtendedTimestamp`, first-wins per field).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TimestampAccumulator {
+struct HeaderTimestamps {
     ntfs_modified: Option<std::time::SystemTime>,
     ntfs_accessed: Option<std::time::SystemTime>,
     ntfs_created: Option<std::time::SystemTime>,
     ext_modified: Option<std::time::SystemTime>,
     ext_accessed: Option<std::time::SystemTime>,
     ext_created: Option<std::time::SystemTime>,
-    dos_modified: Option<std::time::SystemTime>,
 }
 
-impl TimestampAccumulator {
-    pub(crate) fn apply_ntfs(&mut self, ntfs: &Ntfs) {
-        self.apply_ntfs_inner(ntfs, false);
-    }
-
-    pub(crate) fn apply_extended_timestamp(&mut self, ts: &ExtendedTimestamp) {
-        self.apply_extended_timestamp_inner(ts, false);
-    }
-
-    fn apply_ntfs_inner(&mut self, ntfs: &Ntfs, override_existing: bool) {
-        if let Some(t) = ntfs.modified_system_time()
-            && (override_existing || self.ntfs_modified.is_none())
-        {
-            self.ntfs_modified = Some(t);
+impl HeaderTimestamps {
+    fn apply_ntfs(&mut self, ntfs: &Ntfs) {
+        if self.ntfs_modified.is_none() {
+            self.ntfs_modified = ntfs.modified_system_time();
         }
-        if let Some(t) = ntfs.accessed_system_time()
-            && (override_existing || self.ntfs_accessed.is_none())
-        {
-            self.ntfs_accessed = Some(t);
+        if self.ntfs_accessed.is_none() {
+            self.ntfs_accessed = ntfs.accessed_system_time();
         }
-        if let Some(t) = ntfs.created_system_time()
-            && (override_existing || self.ntfs_created.is_none())
-        {
-            self.ntfs_created = Some(t);
+        if self.ntfs_created.is_none() {
+            self.ntfs_created = ntfs.created_system_time();
         }
     }
 
-    fn apply_extended_timestamp_inner(&mut self, ts: &ExtendedTimestamp, override_existing: bool) {
-        if let Some(t) = ts.modified_system_time()
-            && (override_existing || self.ext_modified.is_none())
-        {
-            self.ext_modified = Some(t);
+    fn apply_extended_timestamp(&mut self, ts: &ExtendedTimestamp) {
+        if self.ext_modified.is_none() {
+            self.ext_modified = ts.modified_system_time();
         }
-        if let Some(t) = ts.accessed_system_time()
-            && (override_existing || self.ext_accessed.is_none())
-        {
-            self.ext_accessed = Some(t);
+        if self.ext_accessed.is_none() {
+            self.ext_accessed = ts.accessed_system_time();
         }
-        if let Some(t) = ts.created_system_time()
-            && (override_existing || self.ext_created.is_none())
-        {
-            self.ext_created = Some(t);
+        if self.ext_created.is_none() {
+            self.ext_created = ts.created_system_time();
         }
     }
 
-    pub(crate) fn apply_extra_fields(&mut self, extra_fields: &[ExtraField]) {
-        self.apply_extra_fields_inner(extra_fields, false);
-    }
-
-    /// Applies authoritative central-directory extra fields, overriding any values previously
-    /// populated from a local file header while preserving local-only fields that the central
-    /// directory omits (such as `ExtendedTimestamp` access/creation times).
-    pub(crate) fn apply_central_extra_fields(&mut self, extra_fields: &[ExtraField]) {
-        self.apply_extra_fields_inner(extra_fields, true);
-    }
-
-    fn apply_extra_fields_inner(&mut self, extra_fields: &[ExtraField], override_existing: bool) {
+    fn apply_extra_fields(&mut self, extra_fields: &[ExtraField]) {
         for field in extra_fields {
             match field {
-                ExtraField::Ntfs(ntfs) => self.apply_ntfs_inner(ntfs, override_existing),
-                ExtraField::ExtendedTimestamp(ts) => {
-                    self.apply_extended_timestamp_inner(ts, override_existing)
-                }
+                ExtraField::Ntfs(ntfs) => self.apply_ntfs(ntfs),
+                ExtraField::ExtendedTimestamp(ts) => self.apply_extended_timestamp(ts),
                 _ => {}
             }
         }
     }
 
-    pub(crate) fn apply_dos(&mut self, dos_modified: Option<crate::DateTime>) {
-        if self.dos_modified.is_none() {
-            self.dos_modified = dos_modified.and_then(|dt| dt.to_system_time());
+    const fn modified(&self) -> Option<std::time::SystemTime> {
+        match self.ntfs_modified {
+            Some(t) => Some(t),
+            None => self.ext_modified,
         }
     }
 
-    /// Applies an authoritative central-directory MS-DOS timestamp, overriding any previously
-    /// recorded local-header MS-DOS timestamp when valid.
-    pub(crate) fn apply_central_dos(&mut self, dos_modified: Option<crate::DateTime>) {
-        if let Some(t) = dos_modified.and_then(|dt| dt.to_system_time()) {
-            self.dos_modified = Some(t);
+    const fn accessed(&self) -> Option<std::time::SystemTime> {
+        match self.ntfs_accessed {
+            Some(t) => Some(t),
+            None => self.ext_accessed,
         }
+    }
+
+    const fn created(&self) -> Option<std::time::SystemTime> {
+        match self.ntfs_created {
+            Some(t) => Some(t),
+            None => self.ext_created,
+        }
+    }
+}
+
+/// Incrementally collects timestamp candidates from central and local headers while preserving
+/// deterministic per-field precedence:
+/// central extra (`Ntfs` > `ExtendedTimestamp`) > local extra (`Ntfs` > `ExtendedTimestamp`) >
+/// central MS-DOS `DateTime` (falling back to local MS-DOS only when no central header was seen).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TimestampAccumulator {
+    central: HeaderTimestamps,
+    local: HeaderTimestamps,
+    central_dos: Option<std::time::SystemTime>,
+    local_dos: Option<std::time::SystemTime>,
+    has_central: bool,
+}
+
+impl TimestampAccumulator {
+    pub(crate) fn apply_local_ntfs(&mut self, ntfs: &Ntfs) {
+        self.local.apply_ntfs(ntfs);
+    }
+
+    pub(crate) fn apply_local_extended_timestamp(&mut self, ts: &ExtendedTimestamp) {
+        self.local.apply_extended_timestamp(ts);
+    }
+
+    pub(crate) fn apply_local_extra_fields(&mut self, extra_fields: &[ExtraField]) {
+        self.local.apply_extra_fields(extra_fields);
+    }
+
+    pub(crate) fn apply_local_dos(&mut self, dos_modified: Option<crate::DateTime>) {
+        if self.local_dos.is_none() {
+            self.local_dos = dos_modified.and_then(|dt| dt.to_system_time());
+        }
+    }
+
+    /// Replaces any prior central-directory extra fields with `extra_fields` (first-wins within
+    /// `extra_fields`), preserving local-header candidates for fields omitted by the central header.
+    pub(crate) fn apply_central_extra_fields(&mut self, extra_fields: &[ExtraField]) {
+        self.central = HeaderTimestamps::default();
+        self.central.apply_extra_fields(extra_fields);
+        self.has_central = true;
+    }
+
+    /// Applies the authoritative central-directory MS-DOS timestamp, clearing any previous
+    /// central or local MS-DOS timestamp when the central header carries `(0, 0)` (`None`).
+    pub(crate) fn apply_central_dos(&mut self, dos_modified: Option<crate::DateTime>) {
+        self.central_dos = dos_modified.and_then(|dt| dt.to_system_time());
+        self.has_central = true;
     }
 
     pub(crate) const fn resolve(&self) -> EntryTimestamps {
+        let dos_modified = if self.has_central {
+            self.central_dos
+        } else {
+            self.local_dos
+        };
         EntryTimestamps {
-            modified: match self.ntfs_modified {
+            modified: match self.central.modified() {
                 Some(t) => Some(t),
-                None => match self.ext_modified {
+                None => match self.local.modified() {
                     Some(t) => Some(t),
-                    None => self.dos_modified,
+                    None => dos_modified,
                 },
             },
-            accessed: match self.ntfs_accessed {
+            accessed: match self.central.accessed() {
                 Some(t) => Some(t),
-                None => self.ext_accessed,
+                None => self.local.accessed(),
             },
-            created: match self.ntfs_created {
+            created: match self.central.created() {
                 Some(t) => Some(t),
-                None => self.ext_created,
+                None => self.local.created(),
             },
         }
     }
@@ -330,5 +355,59 @@ mod tests {
         assert_eq!(resolved_dos.modified, Some(dos_st));
         assert_eq!(resolved_dos.accessed, None);
         assert_eq!(resolved_dos.created, None);
+
+        // Central ExtendedTimestamp beats local NTFS for modified, while local NTFS fills
+        // fields omitted by central.
+        let local_ntfs_mod = UNIX_EPOCH + Duration::new(1_000_000_000, 500_000_000);
+        let local_ntfs_acc = UNIX_EPOCH + Duration::new(1_650_000_000, 250_000_000);
+        let local_ntfs =
+            Ntfs::from_system_times(Some(local_ntfs_mod), Some(local_ntfs_acc), None).unwrap();
+        let central_ext_only = [ExtraField::ExtendedTimestamp(ExtendedTimestamp::new(
+            Some(1_750_000_000),
+            None,
+            None,
+        ))];
+        let resolved_central_wins = EntryTimestamps::resolve(
+            &central_ext_only,
+            Some(&[ExtraField::Ntfs(local_ntfs)]),
+            Some(dos_dt),
+        );
+        assert_eq!(
+            resolved_central_wins.modified,
+            Some(UNIX_EPOCH + Duration::from_secs(1_750_000_000))
+        );
+        assert_eq!(resolved_central_wins.accessed, Some(local_ntfs_acc));
+        assert_eq!(resolved_central_wins.created, None);
+
+        // Duplicate central extra fields pick first, and a subsequent central reset clears prior
+        // central slots and overrides local DOS with None when central DOS is unset.
+        let first_ntfs = Ntfs::from_system_times(
+            Some(UNIX_EPOCH + Duration::new(1_600_000_001, 100_000_000)),
+            None,
+            None,
+        )
+        .unwrap();
+        let second_ntfs = Ntfs::from_system_times(
+            Some(UNIX_EPOCH + Duration::new(1_700_000_002, 200_000_000)),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut acc = super::TimestampAccumulator::default();
+        acc.apply_local_dos(Some(dos_dt));
+        acc.apply_central_extra_fields(&[
+            ExtraField::Ntfs(first_ntfs),
+            ExtraField::Ntfs(second_ntfs),
+        ]);
+        acc.apply_central_dos(Some(dos_dt));
+        assert_eq!(
+            acc.resolve().modified,
+            Some(UNIX_EPOCH + Duration::new(1_600_000_001, 100_000_000))
+        );
+
+        // Second central entry without extra fields and with (0, 0) DOS clears both.
+        acc.apply_central_extra_fields(&[]);
+        acc.apply_central_dos(None);
+        assert!(acc.resolve().is_empty());
     }
 }

@@ -609,3 +609,424 @@ fn extract_handles_large_local_extra_field_and_mod_only_dir_extended_timestamp()
         verify_extracted(par_dest.path());
     }
 }
+
+struct RawTimestampEntry<'a> {
+    name: &'a [u8],
+    local_dos_time: u16,
+    local_dos_date: u16,
+    local_extra: Vec<u8>,
+    central_dos_time: u16,
+    central_dos_date: u16,
+    central_extra: Vec<u8>,
+    data: &'a [u8],
+}
+
+fn raw_ntfs_extra(mtime_100ns: u64, atime_100ns: u64, ctime_100ns: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(36);
+    v.extend_from_slice(&0x000Au16.to_le_bytes());
+    v.extend_from_slice(&32u16.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0x0001u16.to_le_bytes());
+    v.extend_from_slice(&24u16.to_le_bytes());
+    v.extend_from_slice(&mtime_100ns.to_le_bytes());
+    v.extend_from_slice(&atime_100ns.to_le_bytes());
+    v.extend_from_slice(&ctime_100ns.to_le_bytes());
+    v
+}
+
+fn unix_to_filetime_ticks(secs: u64, nanos: u32) -> u64 {
+    116_444_736_000_000_000u64 + secs * 10_000_000 + u64::from(nanos / 100)
+}
+
+fn raw_ext_ts_extra(flags: u8, times: &[u32]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&0x5455u16.to_le_bytes());
+    let len = (1 + times.len() * 4) as u16;
+    v.extend_from_slice(&len.to_le_bytes());
+    v.push(flags);
+    for &t in times {
+        v.extend_from_slice(&t.to_le_bytes());
+    }
+    v
+}
+
+fn build_raw_timestamp_zip(entries: &[RawTimestampEntry<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::with_capacity(entries.len());
+
+    for e in entries {
+        offsets.push(out.len() as u32);
+        let crc = crc32fast::hash(e.data);
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        out.extend_from_slice(&e.local_dos_time.to_le_bytes());
+        out.extend_from_slice(&e.local_dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(e.local_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(e.name);
+        out.extend_from_slice(&e.local_extra);
+        out.extend_from_slice(e.data);
+    }
+
+    let cd_start = out.len() as u32;
+    for (e, &off) in entries.iter().zip(&offsets) {
+        let crc = crc32fast::hash(e.data);
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        out.extend_from_slice(&e.central_dos_time.to_le_bytes());
+        out.extend_from_slice(&e.central_dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(e.central_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(e.name);
+        out.extend_from_slice(&e.central_extra);
+    }
+    let cd_size = (out.len() as u32) - cd_start;
+
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn stream_and_archive_match_on_duplicate_paths() {
+    // 2024-06-15 12:00:00 UTC => DOS date 0x58CF, time 0x6000 (1_718_452_800s)
+    let dos_expected = DateTime::from_date_and_time(2024, 6, 15, 12, 0, 0)
+        .unwrap()
+        .to_system_time()
+        .unwrap();
+    let stale_ntfs = raw_ntfs_extra(unix_to_filetime_ticks(1_500_000_000, 123_456_700), 0, 0);
+
+    let zip_bytes = build_raw_timestamp_zip(&[
+        // Exact duplicate file path
+        RawTimestampEntry {
+            name: b"dup.txt",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x58CF,
+            local_extra: vec![],
+            central_dos_time: 0x6000,
+            central_dos_date: 0x58CF,
+            central_extra: stale_ntfs.clone(),
+            data: b"first",
+        },
+        RawTimestampEntry {
+            name: b"dup.txt",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x58CF,
+            local_extra: vec![],
+            central_dos_time: 0x6000,
+            central_dos_date: 0x58CF,
+            central_extra: vec![],
+            data: b"second",
+        },
+        // Normalized-alias duplicate path (`a/./alias.txt` then `a/alias.txt`)
+        RawTimestampEntry {
+            name: b"a/./alias.txt",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x58CF,
+            local_extra: vec![],
+            central_dos_time: 0x6000,
+            central_dos_date: 0x58CF,
+            central_extra: stale_ntfs.clone(),
+            data: b"first",
+        },
+        RawTimestampEntry {
+            name: b"a/alias.txt",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x58CF,
+            local_extra: vec![],
+            central_dos_time: 0x6000,
+            central_dos_date: 0x58CF,
+            central_extra: vec![],
+            data: b"second",
+        },
+        // Duplicate directory path
+        RawTimestampEntry {
+            name: b"dupdir/",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x58CF,
+            local_extra: vec![],
+            central_dos_time: 0x6000,
+            central_dos_date: 0x58CF,
+            central_extra: stale_ntfs,
+            data: b"",
+        },
+        RawTimestampEntry {
+            name: b"dupdir/",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x58CF,
+            local_extra: vec![],
+            central_dos_time: 0x6000,
+            central_dos_date: 0x58CF,
+            central_extra: vec![],
+            data: b"",
+        },
+    ]);
+
+    let seq_dest = TempDir::with_prefix("ts_dup_seq").unwrap();
+    ZipArchive::new(Cursor::new(&zip_bytes))
+        .unwrap()
+        .extract(seq_dest.path())
+        .unwrap();
+
+    let stream_dest = TempDir::with_prefix("ts_dup_stream").unwrap();
+    ZipStreamReader::new(Cursor::new(&zip_bytes))
+        .extract(stream_dest.path())
+        .unwrap();
+
+    for rel in ["dup.txt", "a/alias.txt", "dupdir"] {
+        let m_seq = fs::metadata(seq_dest.path().join(rel))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let m_stream = fs::metadata(stream_dest.path().join(rel))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(m_seq, dos_expected, "ZipArchive mismatch for {rel}");
+        assert_eq!(m_stream, dos_expected, "ZipStreamReader mismatch for {rel}");
+    }
+}
+
+#[test]
+fn duplicate_central_extra_fields_pick_first_across_all_extractors() {
+    let mut dup_ntfs = raw_ntfs_extra(unix_to_filetime_ticks(1_600_000_001, 100_000_000), 0, 0);
+    dup_ntfs.extend(raw_ntfs_extra(
+        unix_to_filetime_ticks(1_700_000_002, 200_000_000),
+        0,
+        0,
+    ));
+
+    let mut dup_ext = raw_ext_ts_extra(0x01, &[1_600_000_003]);
+    dup_ext.extend(raw_ext_ts_extra(0x01, &[1_700_000_004]));
+
+    let zip_bytes = build_raw_timestamp_zip(&[
+        RawTimestampEntry {
+            name: b"ntfs_dup.txt",
+            local_dos_time: 0,
+            local_dos_date: 0,
+            local_extra: vec![],
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: dup_ntfs,
+            data: b"a",
+        },
+        RawTimestampEntry {
+            name: b"ext_dup.txt",
+            local_dos_time: 0,
+            local_dos_date: 0,
+            local_extra: vec![],
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: dup_ext,
+            data: b"b",
+        },
+    ]);
+
+    #[cfg(windows)]
+    let tol = Duration::ZERO;
+    #[cfg(not(windows))]
+    let tol = Duration::from_secs(1);
+
+    let expected_ntfs = UNIX_EPOCH + Duration::new(1_600_000_001, 100_000_000);
+    let expected_ext = UNIX_EPOCH + Duration::from_secs(1_600_000_003);
+
+    let check_dir = |dest: &std::path::Path, label: &str| {
+        let m_ntfs = fs::metadata(dest.join("ntfs_dup.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let m_ext = fs::metadata(dest.join("ext_dup.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_time_approx_eq(m_ntfs, expected_ntfs, tol, &format!("{label} ntfs"));
+        assert_eq!(m_ext, expected_ext, "{label} ext");
+    };
+
+    let d_seq = TempDir::with_prefix("ts_tie_seq").unwrap();
+    ZipArchive::new(Cursor::new(&zip_bytes))
+        .unwrap()
+        .extract(d_seq.path())
+        .unwrap();
+    check_dir(d_seq.path(), "seq");
+
+    let d_stream = TempDir::with_prefix("ts_tie_stream").unwrap();
+    ZipStreamReader::new(Cursor::new(&zip_bytes))
+        .extract(d_stream.path())
+        .unwrap();
+    check_dir(d_stream.path(), "stream");
+
+    let d_stream_strict = TempDir::with_prefix("ts_tie_stream_strict").unwrap();
+    ZipStreamReader::new(Cursor::new(&zip_bytes))
+        .enforce_header_consistency(true)
+        .extract(d_stream_strict.path())
+        .unwrap();
+    check_dir(d_stream_strict.path(), "stream_strict");
+
+    #[cfg(feature = "rayon")]
+    {
+        let d_par = TempDir::with_prefix("ts_tie_par").unwrap();
+        ZipArchive::new(Cursor::new(&zip_bytes))
+            .unwrap()
+            .par_extract(d_par.path())
+            .unwrap();
+        check_dir(d_par.path(), "par");
+    }
+}
+
+#[test]
+fn directory_lfh_local_only_timestamps_and_central_precedence_match_across_extractors() {
+    let central_ext_mod = 1_750_000_000u32;
+    let local_ext_acc = 1_650_000_000u32;
+    let local_ntfs_mod = unix_to_filetime_ticks(1_000_000_000, 500_000_000);
+    let local_ntfs_acc = unix_to_filetime_ticks(1_660_000_000, 250_000_000);
+
+    let zip_bytes = build_raw_timestamp_zip(&[
+        // Dir with central mod-only 0x5455 (0x01) + local 0x5455 (0x03 with ac_time)
+        RawTimestampEntry {
+            name: b"dir_ext/",
+            local_dos_time: 0,
+            local_dos_date: 0,
+            local_extra: raw_ext_ts_extra(0x03, &[central_ext_mod, local_ext_acc]),
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: raw_ext_ts_extra(0x01, &[central_ext_mod]),
+            data: b"",
+        },
+        // Dir with central 0x5455 (1750000000s) + local 0x000A (1000000000.5s, atime 1660000000.25s):
+        // central 0x5455 must win for mtime; local 0x000A fills atime.
+        RawTimestampEntry {
+            name: b"dir_prec/",
+            local_dos_time: 0,
+            local_dos_date: 0,
+            local_extra: raw_ntfs_extra(local_ntfs_mod, local_ntfs_acc, 0),
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: raw_ext_ts_extra(0x01, &[central_ext_mod]),
+            data: b"",
+        },
+        // File with central 0x5455 (1750000000s) + local 0x000A (1000000000.5s, atime 1660000000.25s)
+        RawTimestampEntry {
+            name: b"file_prec.txt",
+            local_dos_time: 0,
+            local_dos_date: 0,
+            local_extra: raw_ntfs_extra(local_ntfs_mod, local_ntfs_acc, 0),
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: raw_ext_ts_extra(0x01, &[central_ext_mod]),
+            data: b"payload",
+        },
+        // File and dir with valid local DOS (2020-05-01) but central (0, 0) DOS -> wall-clock time
+        RawTimestampEntry {
+            name: b"zero_dos.txt",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x50A1,
+            local_extra: vec![],
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: vec![],
+            data: b"z",
+        },
+        RawTimestampEntry {
+            name: b"zero_dos_dir/",
+            local_dos_time: 0x6000,
+            local_dos_date: 0x50A1,
+            local_extra: vec![],
+            central_dos_time: 0,
+            central_dos_date: 0,
+            central_extra: vec![],
+            data: b"",
+        },
+    ]);
+
+    #[cfg(windows)]
+    let tol = Duration::ZERO;
+    #[cfg(not(windows))]
+    let tol = Duration::from_secs(1);
+
+    let verify = |dest: &std::path::Path, label: &str| {
+        let dir_ext_meta = fs::metadata(dest.join("dir_ext")).unwrap();
+        assert_eq!(
+            dir_ext_meta.modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(u64::from(central_ext_mod)),
+            "{label} dir_ext mtime"
+        );
+        assert_eq!(
+            dir_ext_meta.accessed().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(u64::from(local_ext_acc)),
+            "{label} dir_ext atime"
+        );
+
+        for rel in ["dir_prec", "file_prec.txt"] {
+            let meta = fs::metadata(dest.join(rel)).unwrap();
+            assert_eq!(
+                meta.modified().unwrap(),
+                UNIX_EPOCH + Duration::from_secs(u64::from(central_ext_mod)),
+                "{label} {rel} central 0x5455 must beat local 0x000A"
+            );
+            assert_time_approx_eq(
+                meta.accessed().unwrap(),
+                UNIX_EPOCH + Duration::new(1_660_000_000, 250_000_000),
+                tol,
+                &format!("{label} {rel} local 0x000A atime"),
+            );
+        }
+
+        let stale_local_dos = DateTime::from_date_and_time(2020, 5, 1, 12, 0, 0)
+            .unwrap()
+            .to_system_time()
+            .unwrap();
+        for rel in ["zero_dos.txt", "zero_dos_dir"] {
+            let mtime = fs::metadata(dest.join(rel)).unwrap().modified().unwrap();
+            assert_ne!(
+                mtime, stale_local_dos,
+                "{label} {rel} must not retain local DOS when central DOS is (0, 0)"
+            );
+        }
+    };
+
+    let d_seq = TempDir::with_prefix("ts_prec_seq").unwrap();
+    ZipArchive::new(Cursor::new(&zip_bytes))
+        .unwrap()
+        .extract(d_seq.path())
+        .unwrap();
+    verify(d_seq.path(), "seq");
+
+    let d_stream = TempDir::with_prefix("ts_prec_stream").unwrap();
+    ZipStreamReader::new(Cursor::new(&zip_bytes))
+        .extract(d_stream.path())
+        .unwrap();
+    verify(d_stream.path(), "stream");
+
+    #[cfg(feature = "rayon")]
+    {
+        let d_par = TempDir::with_prefix("ts_prec_par").unwrap();
+        ZipArchive::new(Cursor::new(&zip_bytes))
+            .unwrap()
+            .par_extract(d_par.path())
+            .unwrap();
+        verify(d_par.path(), "par");
+    }
+}

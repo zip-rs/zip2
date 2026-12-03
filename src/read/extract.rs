@@ -2330,7 +2330,7 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         for i in 0..self.len() {
             let entry_timestamps = if preserve_timestamps {
-                let (file_name_raw, data) = self
+                let (_, data) = self
                     .shared
                     .files
                     .get_index(i)
@@ -2339,15 +2339,15 @@ impl<R: Read + Seek> ZipArchive<R> {
                     crate::extra_fields::EntryTimestamps::default()
                 } else {
                     let mut acc = crate::extra_fields::TimestampAccumulator::default();
-                    acc.apply_extra_fields(&data.extra_fields.inner);
-                    if data.needs_local_timestamp_extra_fields(data.is_dir(file_name_raw)) {
+                    acc.apply_central_extra_fields(&data.extra_fields.inner);
+                    if data.needs_local_timestamp_extra_fields() {
                         data.apply_local_timestamp_extra_fields(
                             &mut self.reader,
                             &mut extract_buf,
                             &mut acc,
                         )?;
                     }
-                    acc.apply_dos(data.last_modified_time);
+                    acc.apply_central_dos(data.last_modified_time);
                     acc.resolve()
                 }
             } else {
@@ -2776,8 +2776,8 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 }
                 if preserve_timestamps && outpath != directory {
                     let mut acc = crate::extra_fields::TimestampAccumulator::default();
-                    acc.apply_extra_fields(&data.extra_fields.inner);
-                    if data.needs_local_timestamp_extra_fields(true) {
+                    acc.apply_central_extra_fields(&data.extra_fields.inner);
+                    if data.needs_local_timestamp_extra_fields() {
                         let mut stack_scratch = [0u8; 512];
                         data.apply_local_timestamp_extra_fields(
                             &mut self.reader,
@@ -2785,7 +2785,7 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                             &mut acc,
                         )?;
                     }
-                    acc.apply_dos(data.last_modified_time);
+                    acc.apply_central_dos(data.last_modified_time);
                     let timestamps = acc.resolve();
                     let key = normalized_path_key(&outpath);
                     if !timestamps.is_empty() {
@@ -2843,15 +2843,15 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                                 .get_index(idx)
                                 .ok_or(ZipError::FileNotFound)?;
                             let mut acc = crate::extra_fields::TimestampAccumulator::default();
-                            acc.apply_extra_fields(&data.extra_fields.inner);
-                            if data.needs_local_timestamp_extra_fields(false) {
+                            acc.apply_central_extra_fields(&data.extra_fields.inner);
+                            if data.needs_local_timestamp_extra_fields() {
                                 data.apply_local_timestamp_extra_fields(
                                     &mut archive.reader,
                                     buf,
                                     &mut acc,
                                 )?;
                             }
-                            acc.apply_dos(data.last_modified_time);
+                            acc.apply_central_dos(data.last_modified_time);
                             acc.resolve()
                         } else {
                             crate::extra_fields::EntryTimestamps::default()

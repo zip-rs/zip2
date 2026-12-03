@@ -35,16 +35,18 @@ pub(crate) fn filetime_to_system_time(ticks: u64) -> Option<SystemTime> {
     }
 }
 
-/// Converts a [`SystemTime`] to a raw Windows FILETIME (100-nanosecond intervals since
-/// `1601-01-01 00:00:00 UTC`), returning `None` if out of representable `u64` FILETIME range.
+/// Converts a [`SystemTime`] to a non-zero raw Windows FILETIME (100-nanosecond intervals since
+/// `1601-01-01 00:00:00 UTC`), returning `None` if it falls outside the representable non-zero
+/// `u64` FILETIME range (including `[1601-01-01 00:00:00 UTC, +100ns)`, which would floor to the
+/// reserved `0` unset sentinel).
 pub(crate) fn system_time_to_filetime(time: SystemTime) -> Option<u64> {
-    match time.duration_since(UNIX_EPOCH) {
+    let ticks = match time.duration_since(UNIX_EPOCH) {
         Ok(dur) => {
             let secs_ticks = dur.as_secs().checked_mul(TICKS_PER_SECOND)?;
             let subsec_ticks = u64::from(dur.subsec_nanos() / 100);
             UNIX_EPOCH_IN_FILETIME_TICKS
                 .checked_add(secs_ticks)?
-                .checked_add(subsec_ticks)
+                .checked_add(subsec_ticks)?
         }
         Err(err) => {
             let dur = err.duration();
@@ -53,9 +55,10 @@ pub(crate) fn system_time_to_filetime(time: SystemTime) -> Option<u64> {
             // consistently toward earlier 100-nanosecond ticks.
             let subsec_ticks = u64::from(dur.subsec_nanos().div_ceil(100));
             let total_before = secs_ticks.checked_add(subsec_ticks)?;
-            UNIX_EPOCH_IN_FILETIME_TICKS.checked_sub(total_before)
+            UNIX_EPOCH_IN_FILETIME_TICKS.checked_sub(total_before)?
         }
-    }
+    };
+    (ticks != 0).then_some(ticks)
 }
 
 /// The NTFS extra field as described in [PKWARE's APPNOTE.TXT v6.3.9].
@@ -183,8 +186,9 @@ impl Ntfs {
     /// Creates a new `Ntfs` extra field from optional [`SystemTime`] timestamps.
     ///
     /// `None` values are encoded as `0` (unset). Returns `None` if any provided `Some`
-    /// timestamp falls outside the representable 64-bit Windows FILETIME range
-    /// (before `1601-01-01 00:00:00 UTC` or overflowing `u64` 100-nanosecond ticks).
+    /// timestamp falls outside the representable non-zero 64-bit Windows FILETIME range
+    /// (earlier than `1601-01-01 00:00:00.0000001 UTC`, since raw `0` is reserved for unset,
+    /// or overflowing `u64` 100-nanosecond ticks).
     #[must_use]
     pub fn from_system_times(
         modified: Option<SystemTime>,
@@ -340,6 +344,29 @@ mod tests {
         assert_eq!(ntfs.modified_system_time(), Some(sample_st));
         assert_eq!(ntfs.accessed_system_time(), None);
         assert_eq!(ntfs.created_system_time(), Some(post_2038));
+
+        // Raw 0 is reserved for unset, so [1601-01-01T00:00:00Z, +100ns) must return None,
+        // while 1601-01-01T00:00:00Z + 100ns encodes as raw 1 and round-trips losslessly.
+        if let Some(epoch_1601) =
+            UNIX_EPOCH.checked_sub(Duration::from_secs(super::WINDOWS_TO_UNIX_EPOCH_SECS))
+        {
+            assert_eq!(system_time_to_filetime(epoch_1601), None);
+            assert_eq!(Ntfs::from_system_times(Some(epoch_1601), None, None), None);
+            if let Some(plus_50ns) = epoch_1601.checked_add(Duration::from_nanos(50)) {
+                assert_eq!(system_time_to_filetime(plus_50ns), None);
+                assert_eq!(Ntfs::from_system_times(Some(plus_50ns), None, None), None);
+            }
+            if let Some(plus_99ns) = epoch_1601.checked_add(Duration::from_nanos(99)) {
+                assert_eq!(system_time_to_filetime(plus_99ns), None);
+                assert_eq!(Ntfs::from_system_times(Some(plus_99ns), None, None), None);
+            }
+            if let Some(plus_100ns) = epoch_1601.checked_add(Duration::from_nanos(100)) {
+                assert_eq!(system_time_to_filetime(plus_100ns), Some(1));
+                let ntfs_min = Ntfs::from_system_times(Some(plus_100ns), None, None).unwrap();
+                assert_eq!(ntfs_min.mtime(), 1);
+                assert_eq!(ntfs_min.modified_system_time(), Some(plus_100ns));
+            }
+        }
     }
 
     #[cfg(feature = "nt-time")]
