@@ -392,6 +392,15 @@ fn poisoned_error() -> Error {
     Error::other("AesWriter cannot be used after a previous write error")
 }
 
+/// Writer that encrypts a ZIP entry using WinZip AES-CTR and HMAC-SHA1-80.
+///
+/// Any write error returned while writing the AES header or encrypted payload
+/// (including [`ErrorKind::WouldBlock`]) permanently poisons the writer because
+/// the cipher keystream, HMAC state, and inner writer position can no longer be
+/// reconciled safely; subsequent [`Write::write`], [`Write::flush`], and
+/// [`Self::finish`] calls will fail with [`ErrorKind::Other`].
+/// [`ErrorKind::Interrupted`] is retried transparently inside `write_all`, and
+/// errors from [`Write::flush`] alone do not poison the writer.
 pub struct AesWriter<W> {
     writer: W,
     cipher: Cipher,
@@ -488,9 +497,11 @@ impl<W: Write> AesWriter<W> {
         if self.poisoned {
             return Err(poisoned_error());
         }
-        if let Some(header) = self.encrypted_file_header.take() {
+        if self.encrypted_file_header.is_some() {
             self.poisoned = true;
-            self.writer.write_all(&header)?;
+            if let Some(header) = self.encrypted_file_header.take() {
+                self.writer.write_all(&header)?;
+            }
             self.poisoned = false;
         }
 
@@ -754,10 +765,22 @@ mod tests {
         assert!(out_retained.len() > initial_len);
     }
 
+    fn random_test_password() -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(&getrandom::u64().unwrap().to_le_bytes());
+        bytes.extend_from_slice(&getrandom::u64().unwrap().to_le_bytes());
+        bytes
+    }
+
+    fn random_test_password_str() -> String {
+        format!("{:016x}", getrandom::u64().unwrap())
+    }
+
     #[derive(Debug)]
     struct FaultyWriter {
         inner: io::Cursor<Vec<u8>>,
-        fail_at_byte: Option<usize>,
+        fail_at_byte: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+        written_len: std::rc::Rc<std::cell::Cell<usize>>,
         fail_kind: io::ErrorKind,
         fail_once: bool,
         failed: bool,
@@ -769,7 +792,8 @@ mod tests {
         fn fail_after(bytes: usize, kind: io::ErrorKind) -> Self {
             Self {
                 inner: io::Cursor::new(Vec::new()),
-                fail_at_byte: Some(bytes),
+                fail_at_byte: std::rc::Rc::new(std::cell::Cell::new(Some(bytes))),
+                written_len: std::rc::Rc::new(std::cell::Cell::new(0)),
                 fail_kind: kind,
                 fail_once: true,
                 failed: false,
@@ -778,10 +802,36 @@ mod tests {
             }
         }
 
+        fn deferred_fail(
+            kind: io::ErrorKind,
+        ) -> (
+            Self,
+            std::rc::Rc<std::cell::Cell<Option<usize>>>,
+            std::rc::Rc<std::cell::Cell<usize>>,
+        ) {
+            let fail_at_byte = std::rc::Rc::new(std::cell::Cell::new(None));
+            let written_len = std::rc::Rc::new(std::cell::Cell::new(0));
+            (
+                Self {
+                    inner: io::Cursor::new(Vec::new()),
+                    fail_at_byte: std::rc::Rc::clone(&fail_at_byte),
+                    written_len: std::rc::Rc::clone(&written_len),
+                    fail_kind: kind,
+                    fail_once: true,
+                    failed: false,
+                    fail_flush_once: false,
+                    return_zero_at_limit: false,
+                },
+                fail_at_byte,
+                written_len,
+            )
+        }
+
         fn write_zero_after(bytes: usize) -> Self {
             Self {
                 inner: io::Cursor::new(Vec::new()),
-                fail_at_byte: Some(bytes),
+                fail_at_byte: std::rc::Rc::new(std::cell::Cell::new(Some(bytes))),
+                written_len: std::rc::Rc::new(std::cell::Cell::new(0)),
                 fail_kind: io::ErrorKind::WriteZero,
                 fail_once: true,
                 failed: false,
@@ -793,7 +843,8 @@ mod tests {
         fn fail_flush_once(kind: io::ErrorKind) -> Self {
             Self {
                 inner: io::Cursor::new(Vec::new()),
-                fail_at_byte: None,
+                fail_at_byte: std::rc::Rc::new(std::cell::Cell::new(None)),
+                written_len: std::rc::Rc::new(std::cell::Cell::new(0)),
                 fail_kind: kind,
                 fail_once: false,
                 failed: false,
@@ -809,7 +860,7 @@ mod tests {
 
     impl Write for FaultyWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if let Some(limit) = self.fail_at_byte
+            if let Some(limit) = self.fail_at_byte.get()
                 && (!self.fail_once || !self.failed)
             {
                 let pos = self.inner.position() as usize;
@@ -821,9 +872,13 @@ mod tests {
                     return Err(io::Error::new(self.fail_kind, "injected write error"));
                 }
                 let allowed = (limit - pos).min(buf.len());
-                return self.inner.write(&buf[..allowed]);
+                let n = self.inner.write(&buf[..allowed])?;
+                self.written_len.set(self.inner.get_ref().len());
+                return Ok(n);
             }
-            self.inner.write(buf)
+            let n = self.inner.write(buf)?;
+            self.written_len.set(self.inner.get_ref().len());
+            Ok(n)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -843,14 +898,15 @@ mod tests {
 
     #[test]
     fn test_aes_writer_poisons_and_clears_buffer_on_write_error() {
+        let password = random_test_password();
         // AES-256 header is 16-byte salt + 2-byte password verification = 18 bytes.
         // Allow header + 7 bytes of ciphertext, then fail with WouldBlock once.
         let mut sink = FaultyWriter::fail_after(18 + 7, io::ErrorKind::WouldBlock);
         let mut writer =
-            AesWriter::new_with_options(&mut sink, AesMode::Aes256, b"password", None).unwrap();
+            AesWriter::new_with_options(&mut sink, AesMode::Aes256, &password, None).unwrap();
 
         let err = writer
-            .write(b"0123456789abcdef0123456789abcdef")
+            .write(b"aes-writer-partial-write-payload")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert!(
@@ -880,9 +936,10 @@ mod tests {
 
     #[test]
     fn test_aes_writer_poisons_on_write_zero() {
+        let password = random_test_password();
         let mut sink = FaultyWriter::write_zero_after(18 + 5);
         let mut writer =
-            AesWriter::new_with_options(&mut sink, AesMode::Aes256, b"password", None).unwrap();
+            AesWriter::new_with_options(&mut sink, AesMode::Aes256, &password, None).unwrap();
 
         let err = writer.write(b"write-zero payload").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
@@ -898,10 +955,11 @@ mod tests {
 
     #[test]
     fn test_aes_writer_poisons_on_header_write_error() {
+        let password = random_test_password();
         for fail_at in [0usize, 4usize] {
             let mut sink = FaultyWriter::fail_after(fail_at, io::ErrorKind::WouldBlock);
             let mut writer =
-                AesWriter::new_with_options(&mut sink, AesMode::Aes256, b"password", None).unwrap();
+                AesWriter::new_with_options(&mut sink, AesMode::Aes256, &password, None).unwrap();
 
             let err = writer.write(b"payload").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
@@ -922,11 +980,11 @@ mod tests {
 
     #[test]
     fn test_aes_writer_empty_write_before_header() {
+        let password = random_test_password();
         // Failing during header emission on an empty write must poison the writer.
         let mut fail_sink = FaultyWriter::fail_after(4, io::ErrorKind::WouldBlock);
         let mut failing_writer =
-            AesWriter::new_with_options(&mut fail_sink, AesMode::Aes256, b"password", None)
-                .unwrap();
+            AesWriter::new_with_options(&mut fail_sink, AesMode::Aes256, &password, None).unwrap();
         let err = failing_writer.write(&[]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
@@ -940,11 +998,10 @@ mod tests {
         assert_eq!(fail_sink.written().len(), 4);
 
         // Succeeding on an empty write emits the header once and roundtrips cleanly.
-        let password = b"empty-write-password";
         let mut buf = io::Cursor::new(Vec::new());
         {
             let mut writer =
-                AesWriter::new_with_options(&mut buf, AesMode::Aes256, password, None).unwrap();
+                AesWriter::new_with_options(&mut buf, AesMode::Aes256, &password, None).unwrap();
             assert_eq!(writer.write(&[]).unwrap(), 0);
             writer.write_all(b"after empty").unwrap();
             writer.finish().unwrap();
@@ -953,7 +1010,7 @@ mod tests {
         let len = buf.get_ref().len() as u64;
         let mut reader = AesReader::new(&mut buf, AesMode::Aes256, len)
             .unwrap()
-            .validate(password)
+            .validate(&password)
             .unwrap();
         let mut decrypted = Vec::new();
         reader.read_to_end(&mut decrypted).unwrap();
@@ -962,9 +1019,10 @@ mod tests {
 
     #[test]
     fn test_aes_writer_finish_propagates_header_write_error() {
+        let password = random_test_password();
         let mut sink = FaultyWriter::fail_after(4, io::ErrorKind::BrokenPipe);
         let writer =
-            AesWriter::new_with_options(&mut sink, AesMode::Aes256, b"password", None).unwrap();
+            AesWriter::new_with_options(&mut sink, AesMode::Aes256, &password, None).unwrap();
 
         let err = writer.finish().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -973,14 +1031,14 @@ mod tests {
 
     #[test]
     fn test_aes_writer_retries_interrupted_without_poisoning() {
-        let password = b"interrupt-test-password";
+        let password = random_test_password();
         let plaintext = b"interrupted writes should be retried transparently by write_all";
 
         for fail_at in [4usize, 18 + 9, 18 + plaintext.len() + 5] {
             let mut sink = FaultyWriter::fail_after(fail_at, io::ErrorKind::Interrupted);
             {
                 let mut writer =
-                    AesWriter::new_with_options(&mut sink, AesMode::Aes256, password, None)
+                    AesWriter::new_with_options(&mut sink, AesMode::Aes256, &password, None)
                         .unwrap();
                 writer.write_all(plaintext).unwrap();
                 writer.finish().unwrap();
@@ -990,7 +1048,7 @@ mod tests {
             let mut cur = io::Cursor::new(encrypted.as_slice());
             let mut reader = AesReader::new(&mut cur, AesMode::Aes256, encrypted.len() as u64)
                 .unwrap()
-                .validate(password)
+                .validate(&password)
                 .unwrap();
             let mut decrypted = Vec::new();
             reader.read_to_end(&mut decrypted).unwrap();
@@ -1000,11 +1058,11 @@ mod tests {
 
     #[test]
     fn test_aes_writer_flush_error_does_not_poison() {
-        let password = b"flush-retry-password";
+        let password = random_test_password();
         let mut sink = FaultyWriter::fail_flush_once(io::ErrorKind::WouldBlock);
         {
             let mut writer =
-                AesWriter::new_with_options(&mut sink, AesMode::Aes256, password, None).unwrap();
+                AesWriter::new_with_options(&mut sink, AesMode::Aes256, &password, None).unwrap();
             writer.write_all(b"first part ").unwrap();
             let err = writer.flush().unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
@@ -1017,7 +1075,7 @@ mod tests {
         let mut cur = io::Cursor::new(encrypted.as_slice());
         let mut reader = AesReader::new(&mut cur, AesMode::Aes256, encrypted.len() as u64)
             .unwrap()
-            .validate(password)
+            .validate(&password)
             .unwrap();
         let mut decrypted = Vec::new();
         reader.read_to_end(&mut decrypted).unwrap();
@@ -1028,16 +1086,23 @@ mod tests {
     fn test_zip_writer_aes_write_error_poisons_entry() {
         use crate::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-        let mut sink = FaultyWriter::fail_after(1024, io::ErrorKind::WouldBlock);
+        let password = random_test_password_str();
+        let (mut sink, fail_at, written_len) =
+            FaultyWriter::deferred_fail(io::ErrorKind::WouldBlock);
+        let cutoff;
         {
             let mut zip = ZipWriter::new(&mut sink);
             let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Stored)
-                .with_aes_encryption(AesMode::Aes256, "secret");
+                .with_aes_encryption(AesMode::Aes256, &password);
             zip.start_file("entry.bin", options).unwrap();
 
-            // Trigger a partial AES payload write error at byte 1024.
-            let payload = vec![0x5Au8; 2048];
+            // Arm the failure 64 bytes into the AES ciphertext payload (past the local
+            // file header and the 18-byte AES-256 header).
+            cutoff = written_len.get() + 18 + 64;
+            fail_at.set(Some(cutoff));
+
+            let payload = vec![0x5Au8; 256];
             let err = zip.write(&payload).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
@@ -1047,26 +1112,32 @@ mod tests {
             assert_eq!(retry_err.kind(), io::ErrorKind::Other);
             assert!(zip.finish().is_err());
         }
-        assert_eq!(sink.written().len(), 1024);
+        assert_eq!(sink.written().len(), cutoff);
     }
 
     #[test]
     fn test_zip_writer_aes_write_error_drop_does_not_emit_trailer() {
         use crate::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-        let mut sink = FaultyWriter::fail_after(1024, io::ErrorKind::WouldBlock);
+        let password = random_test_password_str();
+        let (mut sink, fail_at, written_len) =
+            FaultyWriter::deferred_fail(io::ErrorKind::WouldBlock);
+        let cutoff;
         {
             let mut zip = ZipWriter::new(&mut sink);
             let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Stored)
-                .with_aes_encryption(AesMode::Aes256, "secret");
+                .with_aes_encryption(AesMode::Aes256, &password);
             zip.start_file("entry.bin", options).unwrap();
 
-            let payload = vec![0x5Au8; 2048];
+            cutoff = written_len.get() + 18 + 64;
+            fail_at.set(Some(cutoff));
+
+            let payload = vec![0x5Au8; 256];
             let err = zip.write(&payload).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
             // Dropping ZipWriter directly must not panic or write a central directory/EOCD.
         }
-        assert_eq!(sink.written().len(), 1024);
+        assert_eq!(sink.written().len(), cutoff);
     }
 }
