@@ -40,6 +40,17 @@ pub(crate) unsafe trait Pod: Copy + 'static {
             )
         }
     }
+
+    #[inline]
+    fn read_from_prefix(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < mem::size_of::<Self>() {
+            return None;
+        }
+        // SAFETY: `Self: Pod` guarantees all bit patterns are valid with no padding or
+        // uninitialized bytes, `bytes.len() >= size_of::<Self>()` guarantees the read is
+        // in-bounds, and `read_unaligned` does not require alignment.
+        Some(unsafe { bytes.as_ptr().cast::<Self>().read_unaligned() })
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -65,6 +76,21 @@ pub(crate) trait FixedSizeBlock: Pod {
 
     #[allow(clippy::wrong_self_convention)]
     fn from_le(self) -> Self;
+
+    #[inline]
+    fn parse_from_slice(bytes: &[u8]) -> ZipResult<Self> {
+        const MAGIC_LEN: usize = mem::size_of::<Magic>();
+        if bytes.len() < MAGIC_LEN + mem::size_of::<Self>() {
+            return Err(invalid!("Unexpected end of {}", type_name::<Self>()));
+        }
+        let magic = Magic::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if magic != Self::MAGIC {
+            return Err(Self::WRONG_MAGIC_ERROR);
+        }
+        let block = Self::read_from_prefix(&bytes[MAGIC_LEN..])
+            .ok_or_else(|| invalid!("Unexpected end of {}", type_name::<Self>()))?;
+        Ok(Self::from_le(block))
+    }
 
     fn parse<R: Read + ?Sized>(reader: &mut R) -> ZipResult<Self> {
         let mut block_with_magic = BlockWithMagic::zeroed();
@@ -718,6 +744,17 @@ mod tests {
         c.set_position(0);
         let block2 = TestBlock::parse(&mut c).unwrap();
         assert_eq!(block, block2);
+        let bytes = c.into_inner();
+        assert_eq!(TestBlock::parse_from_slice(&bytes).unwrap(), block);
+        // Unaligned subslice must also parse cleanly.
+        let mut padded = vec![0u8];
+        padded.extend_from_slice(&bytes);
+        assert_eq!(TestBlock::parse_from_slice(&padded[1..]).unwrap(), block);
+        // Truncated slice and wrong magic must fail.
+        assert!(TestBlock::parse_from_slice(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad = bytes;
+        bad[0] ^= 0xFF;
+        assert!(TestBlock::parse_from_slice(&bad).is_err());
     }
 
     #[test]
