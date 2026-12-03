@@ -239,6 +239,7 @@ fn test_windows_delete_by_handle() {
     );
     assert!(info.nNumberOfLinks > 1);
 
+    #[allow(clippy::useless_conversion)] // bool in windows-sys 0.60/0.61, u8 in 0.101.
     let mut disposition = FILE_DISPOSITION_INFO {
         DeleteFile: true.into(),
     };
