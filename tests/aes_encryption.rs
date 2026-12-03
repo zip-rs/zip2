@@ -971,6 +971,26 @@ mod early_eof {
             assert_eq!(read_all(&mut f, How::ToEnd).unwrap(), p);
         }
     }
+
+    #[test]
+    fn forged_deflate_stream_is_rejected_on_single_read() {
+        for vendor in [1, 2] {
+            for len in [12 * 1024, 64 * 1024] {
+                let b = forged_archive(len, vendor);
+                let mut a = ZipArchive::new(Cursor::new(b)).unwrap();
+                let mut f = a.by_index_decrypt(0, PASSWORD).unwrap();
+                let mut buf = vec![0u8; f.size() as usize];
+                let err = f
+                    .read(&mut buf)
+                    .expect_err(&format!("AE-{vendor} len={len}: forged entry accepted by read"));
+                assert_auth_error(&err);
+                assert!(
+                    f.read(&mut [0u8; 16]).is_err(),
+                    "AE-{vendor}: error not sticky"
+                );
+            }
+        }
+    }
 }
 
 /// Verifies that AES password verification executes the exact same number of instructions
