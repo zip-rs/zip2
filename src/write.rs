@@ -564,7 +564,7 @@ impl<A: Read + Write + Seek> ZipWriter<A> {
     /// # }
     ///```
     pub fn finish_into_readable(mut self) -> ZipResult<ZipArchive<A>> {
-        let (last_file_end, central_start) = self.finalize()?;
+        let (last_file_end, central_start) = self.finalize_for_close()?;
         let inner = self.close_writer()?;
         let comment = mem::take(&mut self.comment);
         let zip64_extensible_data_sector = mem::take(&mut self.zip64_extensible_data_sector);
@@ -1532,8 +1532,14 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// This will return the writer, but one should normally not append any data to the end of the file.
     /// Note that the zipfile will also be finished on drop.
     pub fn finish(mut self) -> ZipResult<W> {
-        let _central_start = self.finalize()?;
+        let _central_start = self.finalize_for_close()?;
         self.close_writer()
+    }
+
+    fn finalize_for_close(&mut self) -> ZipResult<(u64, u64)> {
+        // A failed finalization may leave the cursor inside a local header. Drop must not retry it.
+        self.finalize()
+            .inspect_err(|_| self.inner = GenericZipWriter::Closed)
     }
 
     fn close_writer(&mut self) -> ZipResult<W> {
