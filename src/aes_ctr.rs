@@ -171,11 +171,64 @@ where
             self.pos += target_len;
         }
     }
+
+    /// Rewinds the keystream by `bytes` bytes so an incomplete write can be recovered without
+    /// losing synchronization with `counter` or the partial-block `pos`.
+    ///
+    /// Precondition: `bytes` must not exceed the total number of bytes previously produced by
+    /// this keystream.
+    fn rewind(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+
+        // Fast path: rewind stays within the currently cached partial block.
+        // When `self.pos < AES_BLOCK_SIZE`, `self.buffer` holds block `self.counter - 1`.
+        if self.pos < AES_BLOCK_SIZE && bytes <= self.pos {
+            self.pos -= bytes;
+            return;
+        }
+
+        let bytes_from_block_start = if self.pos < AES_BLOCK_SIZE {
+            debug_assert!(self.counter > 1, "partial block requires counter > 1");
+            self.counter -= 1;
+            bytes - self.pos
+        } else {
+            bytes
+        };
+
+        let full_blocks = (bytes_from_block_start / AES_BLOCK_SIZE) as u128;
+        let rem = bytes_from_block_start % AES_BLOCK_SIZE;
+        if rem == 0 {
+            debug_assert!(
+                self.counter > full_blocks,
+                "cannot rewind past start of AES-CTR keystream"
+            );
+            self.counter -= full_blocks;
+            self.pos = AES_BLOCK_SIZE;
+            zeroize::Zeroize::zeroize(&mut self.buffer);
+        } else {
+            debug_assert!(
+                self.counter > full_blocks + 1,
+                "cannot rewind past start of AES-CTR keystream"
+            );
+            let target_block = self.counter - full_blocks - 1;
+            self.buffer = target_block.to_le_bytes();
+            #[allow(deprecated)]
+            self.cipher
+                .encrypt_block(aes::cipher::Block::<C::Cipher>::from_mut_slice(
+                    &mut self.buffer,
+                ));
+            self.counter = target_block + 1;
+            self.pos = AES_BLOCK_SIZE - rem;
+        }
+    }
 }
 
 /// This trait allows using generic AES ciphers with different key sizes.
 pub trait AesCipher {
     fn crypt_in_place(&mut self, target: &mut [u8]);
+    fn rewind(&mut self, bytes: usize);
 }
 
 /// XORs a slice in place with another slice.
@@ -391,5 +444,109 @@ mod tests {
         stream.crypt_in_place(&mut data);
         assert_ne!(data, [0u8; 16]);
         drop(stream);
+    }
+
+    fn rewind_matches_block_by_block<Aes>(key: &[u8])
+    where
+        Aes: AesKind,
+        Aes::Cipher: KeyInit + BlockCipherEncrypt,
+    {
+        const TOTAL: usize = 2 * 512 + 73;
+        let expected = keystream_block_by_block::<Aes>(key, TOTAL);
+
+        // Exercise rewinds starting from unaligned, block-aligned, and batched (>512 B) positions,
+        // rewinding by 0, within-block, exact block-boundary, cross-block, and full-chunk amounts.
+        let scenarios: &[(usize, usize, usize)] = &[
+            (0, 0, 0),
+            (0, 5, 0),
+            (0, 5, 5),
+            (0, 16, 0),
+            (0, 16, 16),
+            (0, 32, 25),
+            (0, 32, 16),
+            (0, 600, 600),
+            (0, 600, 593),
+            (0, 600, 512),
+            (0, 600, 1),
+            (5, 5, 3),
+            (5, 5, 5),
+            (5, 11, 1),
+            (5, 11, 11),
+            (5, 40, 40),
+            (5, 40, 13),
+            (5, 40, 29),
+            (5, 40, 20),
+            (16, 48, 33),
+            (16, 48, 16),
+            (16, 600, 17),
+            (16, 600, 584),
+            (512, 540, 28),
+            (512, 540, 525),
+            (515, 550, 547),
+        ];
+
+        for &(prefix, chunk, rewind_by) in scenarios {
+            let mut stream = AesCtrZipKeyStream::<Aes>::new(key).unwrap();
+            let mut out = vec![0u8; TOTAL];
+
+            // Encrypt prefix normally.
+            stream.crypt_in_place(&mut out[..prefix]);
+
+            // Encrypt `chunk`, then simulate only `chunk - rewind_by` bytes being committed.
+            let mut scratch = vec![0u8; chunk];
+            stream.crypt_in_place(&mut scratch);
+            let committed = chunk - rewind_by;
+            out[prefix..prefix + committed].copy_from_slice(&scratch[..committed]);
+            stream.rewind(rewind_by);
+
+            // Continue encrypting the remainder from `prefix + committed` to `TOTAL`.
+            let resume = prefix + committed;
+            stream.crypt_in_place(&mut out[resume..]);
+            assert_eq!(
+                out, expected,
+                "rewind mismatch for prefix={prefix}, chunk={chunk}, rewind_by={rewind_by}"
+            );
+        }
+
+        // Partial-block completion to `pos == 16` (5 + 11 = 16) followed by rewinding all 16 bytes.
+        let mut stream = AesCtrZipKeyStream::<Aes>::new(key).unwrap();
+        let mut out = vec![0u8; TOTAL];
+        stream.crypt_in_place(&mut out[..5]);
+        stream.crypt_in_place(&mut out[5..16]);
+        stream.rewind(16);
+        out[..16].fill(0);
+        stream.crypt_in_place(&mut out[..]);
+        assert_eq!(
+            out, expected,
+            "partial-block completion rewind(16) mismatch"
+        );
+
+        // Consecutive rewinds through `pos == 0` (including `rewind(0)` at `pos == 0`).
+        let mut stream = AesCtrZipKeyStream::<Aes>::new(key).unwrap();
+        let mut out = vec![0u8; TOTAL];
+        stream.crypt_in_place(&mut out[..37]); // pos == 5
+        stream.rewind(5); // leaves pos == 0 at offset 32
+        stream.rewind(0); // no-op at pos == 0
+        stream.rewind(1); // crosses back into block 2 (offset 31)
+        stream.rewind(16); // crosses back into block 1 (offset 15)
+        out[15..37].fill(0);
+        stream.crypt_in_place(&mut out[15..]);
+        assert_eq!(out, expected, "consecutive rewinds through pos==0 mismatch");
+    }
+
+    #[test]
+    fn rewind_produces_exact_keystream() {
+        let random_key = |len: usize| -> Vec<u8> {
+            let mut key = Vec::with_capacity(len);
+            while key.len() < len {
+                key.extend_from_slice(&getrandom::u64().unwrap().to_le_bytes());
+            }
+            key.truncate(len);
+            key
+        };
+
+        rewind_matches_block_by_block::<Aes128>(&random_key(16));
+        rewind_matches_block_by_block::<Aes192>(&random_key(24));
+        rewind_matches_block_by_block::<Aes256>(&random_key(32));
     }
 }
