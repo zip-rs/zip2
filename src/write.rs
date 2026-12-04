@@ -1768,15 +1768,18 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     fn write_central_and_footer(&mut self) -> Result<(u64, bool), ZipError> {
-        let writer = self.inner.try_inner_mut()?;
+        // Buffer the many small writes of the central directory and footer.
+        let mut writer = io::BufWriter::new(self.inner.try_inner_mut()?);
 
         let mut version_needed = u16::from(MIN_VERSION);
         let central_start = writer.stream_position()?;
+        // Sum the header sizes instead of asking for the stream position, which would flush the
+        // buffer before the footer.
+        let mut central_size = 0u64;
         for (filename_raw, file) in &mut self.files {
-            file.write_central_directory_header(writer, filename_raw)?;
+            central_size += file.write_central_directory_header(&mut writer, filename_raw)? as u64;
             version_needed = version_needed.max(file.version_needed());
         }
-        let central_size = writer.stream_position()? - central_start;
         let is64 = self.files.len() > ZIP64_ENTRY_THR
             || central_size.max(central_start) > ZIP64_BYTES_THR
             || self.zip64_extensible_data_sector.is_some();
@@ -1801,7 +1804,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 zip64_extensible_data_sector,
             };
 
-            zip64_footer.write(writer)?;
+            zip64_footer.write(&mut writer)?;
 
             let zip64_footer = Zip64CentralDirectoryEndLocator {
                 disk_with_central_directory: 0,
@@ -1809,7 +1812,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 number_of_disks: 1,
             };
 
-            zip64_footer.write(writer)?;
+            zip64_footer.write(&mut writer)?;
         }
 
         let central_directory_size = if is64 {
@@ -1828,7 +1831,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             central_directory_size,
             central_directory_offset: central_start.min(ZIP64_BYTES_THR) as u32,
         };
-        footer.write(writer)?;
+        footer.write(&mut writer)?;
+        writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
         Ok((central_start, is64))
     }
 
@@ -3161,7 +3167,7 @@ impl ZipFileData {
         &mut self,
         writer: &mut T,
         file_name_raw: &[u8],
-    ) -> ZipResult<()> {
+    ) -> ZipResult<usize> {
         // Rebuild the ZIP64 extra field from the entry's current sizes and offset so it carries
         // exactly the values the central header marks with the 0xFFFFFFFF sentinel (APPNOTE
         // 4.5.3), and nothing more. The previous code edited an existing field in place and set
@@ -3264,7 +3270,7 @@ impl ZipFileData {
         }
         // file comment
         writer.write_all(self.file_comment_raw())?;
-        Ok(())
+        Ok(header_size)
     }
 
     pub(crate) fn write_local_header<T: Write>(
