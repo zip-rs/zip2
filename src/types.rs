@@ -226,6 +226,101 @@ impl ZipFileData {
         }
     }
 
+    /// Returns `true` if this entry's central-directory extra fields already contain an NTFS
+    /// (`0x000A`) record with non-zero modification, access, and creation timestamps.
+    pub(crate) fn has_complete_ntfs_timestamps(&self) -> bool {
+        self.extra_fields.inner.iter().any(|ef| {
+            matches!(
+                ef,
+                ExtraField::Ntfs(ntfs)
+                    if ntfs.mtime() != 0 && ntfs.atime() != 0 && ntfs.ctime() != 0
+            )
+        })
+    }
+
+    /// Returns `true` if reading the local file header's extra fields may supply timestamp
+    /// fields omitted from the central directory (e.g. local-only `ExtendedTimestamp`
+    /// `ac_time`/`cr_time` or local NTFS timestamps).
+    ///
+    /// Skipped whenever the central directory already carries complete NTFS (`0x000A`) times,
+    /// because central-directory NTFS fills all three fields (`modified`, `accessed`, `created`).
+    pub(crate) fn needs_local_timestamp_extra_fields(&self) -> bool {
+        !self.has_complete_ntfs_timestamps()
+    }
+
+    /// Reads NTFS (`0x000A`) and Extended Timestamp (`0x5455`) extra fields from the entry's
+    /// local file header directly into `acc`, reusing `scratch` (zero heap allocation whenever
+    /// `scratch.len() >= extra_field_length`) and caching `self.data_start` as a side effect.
+    ///
+    /// Malformed or unrelated local extra fields are skipped so extraction continues using
+    /// central-directory metadata unless strict header consistency checking is enabled.
+    pub(crate) fn apply_local_timestamp_extra_fields<R: Read + Seek + ?Sized>(
+        &self,
+        reader: &mut R,
+        scratch: &mut [u8],
+        acc: &mut crate::extra_fields::TimestampAccumulator,
+    ) -> ZipResult<()> {
+        reader.seek(SeekFrom::Start(self.header_start))?;
+        let block = ZipLocalEntryBlock::parse(reader)?;
+
+        let variable_fields_len =
+            u64::from(block.file_name_length) + u64::from(block.extra_field_length);
+        let data_start = self
+            .header_start
+            .checked_add((size_of::<Magic>() + size_of::<ZipLocalEntryBlock>()) as u64)
+            .and_then(|v| v.checked_add(variable_fields_len))
+            .ok_or(ZipError::InvalidArchive(Cow::Borrowed(
+                "Local header end offset overflows u64",
+            )))?;
+        let _ = self.data_start.set(data_start);
+
+        let extra_len = usize::from(block.extra_field_length);
+        if extra_len == 0 {
+            return Ok(());
+        }
+
+        reader.seek(SeekFrom::Current(i64::from(block.file_name_length)))?;
+        let mut fallback_buf;
+        let extra_buf: &mut [u8] = if let Some(slice) = scratch.get_mut(..extra_len) {
+            slice
+        } else {
+            fallback_buf = vec![0u8; extra_len];
+            &mut fallback_buf
+        };
+        reader.read_exact(extra_buf)?;
+
+        let mut pos = 0usize;
+        while pos + 4 <= extra_buf.len() {
+            let header_id = u16::from_le_bytes([extra_buf[pos], extra_buf[pos + 1]]);
+            let field_len = u16::from_le_bytes([extra_buf[pos + 2], extra_buf[pos + 3]]);
+            let payload_start = pos + 4;
+            let Some(payload_end) = payload_start.checked_add(usize::from(field_len)) else {
+                break;
+            };
+            let Some(payload) = extra_buf.get(payload_start..payload_end) else {
+                break;
+            };
+            if header_id == crate::extra_fields::UsedExtraField::Ntfs.as_u16() {
+                if let Ok(ntfs) = crate::extra_fields::Ntfs::try_from_reader(
+                    &mut std::io::Cursor::new(payload),
+                    field_len,
+                ) {
+                    acc.apply_local_ntfs(&ntfs);
+                }
+            } else if header_id == crate::extra_fields::UsedExtraField::ExtendedTimestamp.as_u16()
+                && let Ok(ts) = crate::extra_fields::ExtendedTimestamp::try_from_reader(
+                    &mut std::io::Cursor::new(payload),
+                    field_len,
+                    true,
+                )
+            {
+                acc.apply_local_extended_timestamp(&ts);
+            }
+            pos = payload_end;
+        }
+        Ok(())
+    }
+
     pub(crate) fn find_content<'a, R: Read + Seek + ?Sized>(
         &self,
         reader: &'a mut R,

@@ -216,34 +216,54 @@ impl DateTime {
         DateTime::default()
     }
 
-    #[cfg(feature = "chrono")]
-    /// Generate a `SystemTime` from a `DateTime`.
-    pub(crate) fn datetime_to_systemtime(&self) -> Option<std::time::SystemTime> {
-        if let Some(chrono_datetime) = self.generate_chrono_datetime() {
-            let time = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-                chrono_datetime,
-                chrono::Utc,
-            );
-            return Some(time.into());
-        }
-        None
+    /// Converts this [`DateTime`] to a UTC [`std::time::SystemTime`], returning `None`
+    /// if the raw MS-DOS fields do not represent a valid calendar date and time or if
+    /// the resulting instant cannot be represented by [`std::time::SystemTime`] on the
+    /// current platform.
+    #[must_use]
+    pub fn to_system_time(&self) -> Option<std::time::SystemTime> {
+        self.datetime_to_systemtime()
     }
 
-    #[cfg(feature = "chrono")]
-    /// Generate a `NaiveDateTime` from a `DateTime`.
-    fn generate_chrono_datetime(&self) -> Option<chrono::NaiveDateTime> {
-        if let Some(chrono_date) = chrono::NaiveDate::from_ymd_opt(
-            self.year().into(),
-            self.month().into(),
-            self.day().into(),
-        ) && let Some(chrono_datetime) = chrono_date.and_hms_opt(
-            self.hour().into(),
-            self.minute().into(),
-            self.second().into(),
-        ) {
-            return Some(chrono_datetime);
+    /// Generate a UTC `SystemTime` from a `DateTime` using pure Gregorian calendar arithmetic.
+    pub(crate) fn datetime_to_systemtime(&self) -> Option<std::time::SystemTime> {
+        let year = self.year();
+        let month = self.month();
+        let day = self.day();
+        let hour = self.hour();
+        let minute = self.minute();
+        let second = self.second();
+
+        if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+            return None;
         }
-        None
+        let max_day = Self::max_day_in_month(year, month);
+        if day == 0 || day > max_day {
+            return None;
+        }
+
+        let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+        let days_u64 = u64::try_from(days).ok()?;
+        let secs = days_u64
+            .checked_mul(86_400)?
+            .checked_add(u64::from(hour) * 3600)?
+            .checked_add(u64::from(minute) * 60)?
+            .checked_add(u64::from(second))?;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+    }
+
+    pub(crate) const fn max_day_in_month(year: u16, month: u8) -> u8 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if Self::is_leap_year_const(year) => 29,
+            2 => 28,
+            _ => 0,
+        }
+    }
+
+    const fn is_leap_year_const(year: u16) -> bool {
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
     }
 
     /// Converts an msdos (u16, u16) pair to a `DateTime` object
@@ -396,6 +416,59 @@ impl DateTime {
     pub const fn second(&self) -> u8 {
         ((self.timepart & 0b0000_0000_0001_1111) << 1) as u8
     }
+}
+
+impl TryFrom<std::time::SystemTime> for DateTime {
+    type Error = DateTimeRangeError;
+
+    fn try_from(value: std::time::SystemTime) -> Result<Self, Self::Error> {
+        // MS-DOS timestamps represent 1980-01-01 00:00:00 through 2107-12-31 23:59:59 UTC
+        // (with odd seconds rounded down to even).
+        const MIN_DOS_SECS: u64 = 315_532_800; // 1980-01-01 00:00:00 UTC
+        const MAX_DOS_SECS: u64 = 4_354_819_199; // 2107-12-31 23:59:59 UTC
+
+        let secs = value
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| DateTimeRangeError)?
+            .as_secs();
+        if !(MIN_DOS_SECS..=MAX_DOS_SECS).contains(&secs) {
+            return Err(DateTimeRangeError);
+        }
+        let days = (secs / 86_400) as i64;
+        let sod = (secs % 86_400) as u32;
+        let hour = (sod / 3600) as u8;
+        let minute = ((sod % 3600) / 60) as u8;
+        let second = (sod % 60) as u8;
+        let (year, month, day) = civil_from_days(days);
+        Self::from_date_and_time(year.try_into()?, month, day, hour, minute, second)
+    }
+}
+
+/// Howard Hinnant's `days_from_civil`: returns the number of days since `1970-01-01`
+/// in the proleptic Gregorian calendar.
+const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Howard Hinnant's `civil_from_days`: inverse of [`days_from_civil`], returning
+/// `(year, month, day)` in the proleptic Gregorian calendar.
+const fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u8, u8) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u8, d as u8)
 }
 
 #[cfg(feature = "time")]
@@ -781,5 +854,108 @@ mod tests {
         assert!(DateTime::is_leap_year(2400));
         assert!(!DateTime::is_leap_year(1900));
         assert!(!DateTime::is_leap_year(2100));
+    }
+
+    #[test]
+    fn system_time_roundtrip_and_boundaries() {
+        use super::DateTime;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let cases = [
+            // (year, month, day, hour, minute, second, expected_unix_secs)
+            (1980, 1, 1, 0, 0, 0, 315_532_800u64),
+            (1999, 12, 31, 23, 59, 58, 946_684_798),
+            (2000, 2, 29, 12, 34, 56, 951_827_696),
+            (2000, 3, 1, 0, 0, 0, 951_868_800),
+            (2024, 2, 29, 23, 59, 58, 1_709_251_198),
+            (2038, 1, 19, 3, 14, 6, 0x7FFF_FFFE),
+            (2100, 2, 28, 23, 59, 58, 4_107_542_398),
+            (2100, 3, 1, 0, 0, 0, 4_107_542_400),
+            (2107, 12, 31, 23, 59, 58, 4_354_819_198),
+        ];
+
+        for (y, mo, d, h, mi, s, expected_secs) in cases {
+            let dt = DateTime::from_date_and_time(y, mo, d, h, mi, s).unwrap();
+            let expected_st = UNIX_EPOCH + Duration::from_secs(expected_secs);
+            assert_eq!(
+                dt.to_system_time(),
+                Some(expected_st),
+                "to_system_time mismatch for {dt}"
+            );
+            assert_eq!(
+                DateTime::try_from(expected_st).unwrap(),
+                dt,
+                "TryFrom<SystemTime> mismatch for {dt}"
+            );
+            // Odd second (expected_secs + 1) rounds down to even per MS-DOS spec.
+            let odd_st = UNIX_EPOCH + Duration::from_secs(expected_secs + 1);
+            assert_eq!(
+                DateTime::try_from(odd_st).unwrap(),
+                dt,
+                "odd-second rounding mismatch for {dt}"
+            );
+        }
+
+        // Out-of-range SystemTime values must fail cleanly.
+        assert!(DateTime::try_from(UNIX_EPOCH).is_err());
+        assert!(DateTime::try_from(UNIX_EPOCH + Duration::from_secs(315_532_799)).is_err());
+        assert!(DateTime::try_from(UNIX_EPOCH + Duration::from_secs(4_354_819_200)).is_err());
+        if let Some(before_epoch) = UNIX_EPOCH.checked_sub(Duration::from_secs(1)) {
+            assert!(DateTime::try_from(before_epoch).is_err());
+        }
+
+        // Invalid raw MS-DOS dates/times must return None from to_system_time().
+        let invalid_raw = [
+            (0x0000u16, 0x0000u16), // 1980-00-00
+            (0xFFFFu16, 0xFFFFu16), // 2107-15-31 31:63:62
+            // 2018-02-29 (non-leap year): year offset = 38, month = 2, day = 29
+            ((38 << 9) | (2 << 5) | 29, 0),
+            // 2100-02-29 (century non-leap year): year offset = 120, month = 2, day = 29
+            ((120 << 9) | (2 << 5) | 29, 0),
+            // Valid date, second = 60 (raw 5-bit value = 30)
+            (DateTime::DEFAULT.datepart(), 30),
+            // Valid date, minute = 60
+            (DateTime::DEFAULT.datepart(), 60 << 5),
+            // Valid date, hour = 24
+            (DateTime::DEFAULT.datepart(), 24 << 11),
+        ];
+        for (datepart, timepart) in invalid_raw {
+            // SAFETY: Intentionally constructing raw invalid MS-DOS bit patterns to test `to_system_time()` validation.
+            let dt = unsafe { DateTime::from_msdos_unchecked(datepart, timepart) };
+            assert_eq!(
+                dt.to_system_time(),
+                None,
+                "expected None for invalid raw MS-DOS ({datepart:#06x}, {timepart:#06x})"
+            );
+        }
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn to_system_time_matches_chrono() {
+        use super::DateTime;
+        use std::time::SystemTime;
+
+        let samples = [
+            DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).unwrap(),
+            DateTime::from_date_and_time(1984, 2, 29, 6, 7, 8).unwrap(),
+            DateTime::from_date_and_time(1999, 12, 31, 23, 59, 58).unwrap(),
+            DateTime::from_date_and_time(2000, 2, 29, 0, 0, 0).unwrap(),
+            DateTime::from_date_and_time(2000, 3, 1, 12, 0, 0).unwrap(),
+            DateTime::from_date_and_time(2024, 2, 29, 18, 45, 30).unwrap(),
+            DateTime::from_date_and_time(2038, 1, 19, 3, 14, 6).unwrap(),
+            DateTime::from_date_and_time(2038, 1, 19, 3, 14, 8).unwrap(),
+            DateTime::from_date_and_time(2100, 2, 28, 23, 59, 58).unwrap(),
+            DateTime::from_date_and_time(2100, 3, 1, 0, 0, 0).unwrap(),
+            DateTime::from_date_and_time(2107, 12, 31, 23, 59, 58).unwrap(),
+        ];
+
+        for dt in samples {
+            let naive = chrono::NaiveDateTime::try_from(dt).unwrap();
+            let chrono_st: SystemTime =
+                chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc)
+                    .into();
+            assert_eq!(dt.to_system_time(), Some(chrono_st), "mismatch for {dt}");
+        }
     }
 }

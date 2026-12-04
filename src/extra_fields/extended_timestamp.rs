@@ -7,6 +7,14 @@ use crate::result::{ZipError, ZipResult};
 use crate::unstable::LittleEndianReadExt;
 use core::mem;
 use std::io::{Read, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Converts a [`SystemTime`] to unsigned 32-bit UNIX epoch seconds for [`ExtendedTimestamp`],
+/// returning `None` if before `1970-01-01 00:00:00 UTC` or after `u32::MAX`.
+pub(crate) fn system_time_to_unix_u32(time: SystemTime) -> Option<u32> {
+    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    u32::try_from(secs).ok()
+}
 
 /// `ExtendedTimestamp` Flags
 #[rustfmt::skip]
@@ -227,6 +235,30 @@ impl ExtendedTimestamp {
     #[must_use]
     pub fn cr_time(&self) -> Option<u32> {
         self.created
+    }
+
+    /// Returns the last modification timestamp as a [`SystemTime`], if defined and
+    /// representable on the current platform.
+    #[must_use]
+    pub fn modified_system_time(&self) -> Option<SystemTime> {
+        self.modified
+            .and_then(|ts| UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(ts))))
+    }
+
+    /// Returns the last access timestamp as a [`SystemTime`], if defined and
+    /// representable on the current platform.
+    #[must_use]
+    pub fn accessed_system_time(&self) -> Option<SystemTime> {
+        self.accessed
+            .and_then(|ts| UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(ts))))
+    }
+
+    /// Returns the creation timestamp as a [`SystemTime`], if defined and
+    /// representable on the current platform.
+    #[must_use]
+    pub fn created_system_time(&self) -> Option<SystemTime> {
+        self.created
+            .and_then(|ts| UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(ts))))
     }
 
     /// Creates a new `ExtendedTimestamp` extra field with optional modification, access,
@@ -620,5 +652,39 @@ mod tests {
         assert_eq!(serialized.len(), (2 + 2) + (1 + 4)); // magic, length, flag, date
         // central header only keeps the modification
         assert_eq!(&serialized[4..], &[0b0000_0111, 0x01, 0xF1, 0x53, 0x65]);
+    }
+
+    #[test]
+    fn test_extended_timestamp_system_time_conversions() {
+        use super::system_time_to_unix_u32;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let ts = ExtendedTimestamp::new(Some(0), Some(1_715_000_001), Some(u32::MAX));
+        assert_eq!(ts.modified_system_time(), Some(UNIX_EPOCH));
+        assert_eq!(
+            ts.accessed_system_time(),
+            Some(UNIX_EPOCH + Duration::from_secs(1_715_000_001))
+        );
+        assert_eq!(
+            ts.created_system_time(),
+            UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(u32::MAX)))
+        );
+
+        assert_eq!(system_time_to_unix_u32(UNIX_EPOCH), Some(0));
+        assert_eq!(
+            system_time_to_unix_u32(UNIX_EPOCH + Duration::new(1_715_000_001, 999_999_999)),
+            Some(1_715_000_001)
+        );
+        assert_eq!(
+            system_time_to_unix_u32(UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX))),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            system_time_to_unix_u32(UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) + 1)),
+            None
+        );
+        if let Some(pre_epoch) = UNIX_EPOCH.checked_sub(Duration::from_secs(1)) {
+            assert_eq!(system_time_to_unix_u32(pre_epoch), None);
+        }
     }
 }
