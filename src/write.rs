@@ -959,6 +959,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             debug_assert!(file_end >= self.stats.start);
             file.compressed_size = file_end - self.stats.start;
 
+            // A partial metadata write can leave the cursor inside the header.
+            // Keep the writer closed on error so Drop cannot retry from there.
+            let mut inner = mem::replace(&mut self.inner, GenericZipWriter::Closed);
+            let writer = inner.try_inner_mut()?;
             if !file.is_using_data_descriptor() {
                 // Not using a data descriptor means the underlying writer
                 // supports seeking, so we can go back and update the AES Extra
@@ -983,9 +987,10 @@ impl<W: Write + Seek> ZipWriter<W> {
                 file.update_local_file_header(writer, file_name_raw)?;
                 writer.seek(SeekFrom::Start(file_end))?;
             }
+            self.inner = inner;
         }
         if self.flush_on_finish_file {
-            let result = writer.flush();
+            let result = self.inner.try_inner_mut()?.flush();
             self.ok_or_abort_file(result)?;
         }
 

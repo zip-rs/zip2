@@ -61,3 +61,12 @@ fn finish_returns_header_write_error() {
 fn finish_into_readable_returns_header_write_error() {
     check_finish_error(|writer| writer.finish_into_readable().map(drop));
 }
+
+#[test]
+fn start_file_header_write_error_does_not_retry_on_drop() {
+    check_finish_error(|mut writer| {
+        let result = writer.start_file("second", SimpleFileOptions::default());
+        drop(writer);
+        result
+    });
+}
