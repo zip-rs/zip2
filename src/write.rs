@@ -959,6 +959,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             debug_assert!(file_end >= self.stats.start);
             file.compressed_size = file_end - self.stats.start;
 
+            // A partial metadata write can leave the cursor inside the header.
+            // Keep the writer closed on error so Drop cannot retry from there.
+            let mut inner = mem::replace(&mut self.inner, GenericZipWriter::Closed);
+            let writer = inner.try_inner_mut()?;
             if !file.is_using_data_descriptor() {
                 // Not using a data descriptor means the underlying writer
                 // supports seeking, so we can go back and update the AES Extra
@@ -983,9 +987,10 @@ impl<W: Write + Seek> ZipWriter<W> {
                 file.update_local_file_header(writer, file_name_raw)?;
                 writer.seek(SeekFrom::Start(file_end))?;
             }
+            self.inner = inner;
         }
         if self.flush_on_finish_file {
-            let result = writer.flush();
+            let result = self.inner.try_inner_mut()?.flush();
             self.ok_or_abort_file(result)?;
         }
 
@@ -1683,9 +1688,14 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     fn finalize(&mut self) -> ZipResult<(u64, u64)> {
+        self.finish_file()
+            .and_then(|()| self.finish_central_directory())
+            .inspect_err(|_| self.inner = GenericZipWriter::Closed)
+    }
+
+    fn finish_central_directory(&mut self) -> ZipResult<(u64, u64)> {
         /// Longest stale tail that [`Self::finalize`] blanks in place rather than moving the footer.
         const STALE_FILL_MAX_LEN: u64 = 0xFF00;
-        self.finish_file()?;
 
         let (last_file_end, is_zip64) = self.write_central_and_footer()?;
         let mut central_start = last_file_end;
