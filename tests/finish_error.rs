@@ -70,3 +70,15 @@ fn start_file_header_write_error_does_not_retry_on_drop() {
         result
     });
 }
+
+#[test]
+fn finish_footer_write_error_does_not_retry_on_drop() {
+    // With no entries, the footer is the first write to the existing bytes.
+    let writer = ZipWriter::new(FailOnOverwrite {
+        cursor: Cursor::new(vec![0]),
+        ..Default::default()
+    });
+    assert!(
+        matches!(writer.finish(), Err(ZipError::Io(e)) if e.to_string() == "header write failed")
+    );
+}
