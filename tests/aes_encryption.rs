@@ -980,9 +980,9 @@ mod early_eof {
                 let mut a = ZipArchive::new(Cursor::new(b)).unwrap();
                 let mut f = a.by_index_decrypt(0, PASSWORD).unwrap();
                 let mut buf = vec![0u8; f.size() as usize];
-                let err = f
-                    .read(&mut buf)
-                    .expect_err(&format!("AE-{vendor} len={len}: forged entry accepted by read"));
+                let err = f.read(&mut buf).expect_err(&format!(
+                    "AE-{vendor} len={len}: forged entry accepted by read"
+                ));
                 assert_auth_error(&err);
                 assert!(
                     f.read(&mut [0u8; 16]).is_err(),
