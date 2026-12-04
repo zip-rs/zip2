@@ -795,7 +795,10 @@ fn delete_by_handle(file: std::fs::File) -> std::io::Result<()> {
     let success = if ex_success != 0 {
         ex_success
     } else {
-        let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        #[allow(clippy::useless_conversion)] // bool in windows-sys 0.60/0.61, u8 in 0.101.
+        let mut disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: true.into(),
+        };
         unsafe {
             SetFileInformationByHandle(
                 handle,
