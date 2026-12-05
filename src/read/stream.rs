@@ -785,9 +785,27 @@ fn staged_file_identity(
 }
 
 /// A path in `dest` with a random name.
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 fn staging_path(dest: &Path) -> io::Result<PathBuf> {
     let n = getrandom::u64().map_err(io::Error::other)?;
     Ok(dest.join(format!(".zip-extract-{n:016x}")))
+}
+
+/// A path in `dest` with a random name.
+#[cfg(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+))]
+fn staging_path(_dest: &Path) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "extracting to a staging directory requires the `getrandom` feature on this wasm32 target",
+    ))
 }
 
 /// Creates a new, empty directory with a random name in `dest`.

@@ -327,6 +327,28 @@ use crate::unstable::path_to_string;
 use crate::zipcrypto::CHUNK_SIZE;
 pub use zip_writer::ZipWriter;
 
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
+fn random_zipcrypto_prefix() -> ZipResult<[u8; 10]> {
+    let mut prefix = [0u8; 10];
+    getrandom::fill(&mut prefix).map_err(|e| invalid!("getrandom returned error: {}", e))?;
+    Ok(prefix)
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+))]
+fn random_zipcrypto_prefix() -> ZipResult<[u8; 10]> {
+    Err(UnsupportedArchive(
+        "ZipCrypto encryption requires the `getrandom` feature on this wasm32 target",
+    ))
+}
+
 #[derive(Default, Debug)]
 struct ZipWriterStats {
     hasher: Hasher,
@@ -828,6 +850,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             file.flags.set(ZipFlags::UsingDataDescriptor, descriptor);
         }
         file.version_made_by = file.version_made_by.max(file.version_needed() as u8);
+        let zipcrypto_prefix = match options.encrypt_with {
+            Some(EncryptWith::ZipCrypto(..)) => Some(random_zipcrypto_prefix()?),
+            _ => None,
+        };
         let index = self.insert_file_data(file_name_raw, file)?;
         self.writing_to_file = true;
         let result: ZipResult<()> = {
@@ -859,6 +885,8 @@ impl<W: Write + Seek> ZipWriter<W> {
                 self.inner = GenericZipWriter::Storer(MaybeEncrypted::Aes(aeswriter));
             }
             Some(EncryptWith::ZipCrypto(keys, ..)) => {
+                let prefix =
+                    zipcrypto_prefix.ok_or_else(|| invalid!("missing ZipCrypto header prefix"))?;
                 let writer = self.close_writer()?;
                 // With ZipCrypto, we _need_ to use a data descriptor so that
                 // we can initialize the stream properly.
@@ -870,9 +898,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 self.stats.start = zipwriter.writer.stream_position()?;
                 // crypto_header is counted as part of the data
                 let mut crypto_header = [0u8; 12];
-                let rand_result = getrandom::fill(&mut crypto_header[0..10])
-                    .map_err(|e| invalid!("getrandom returned error: {}", e));
-                self.ok_or_abort_file(rand_result)?;
+                crypto_header[0..10].copy_from_slice(&prefix);
                 let file = &mut self.files[index];
                 // The last two bytes of the header should either be the CRC of
                 // the file _OR_ the last timepart of the last modified time if
