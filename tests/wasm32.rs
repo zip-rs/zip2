@@ -126,9 +126,7 @@ fn test_zipcrypto_requires_getrandom_without_feature() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-    let password = getrandom::u64()
-        .expect("random password generation")
-        .to_le_bytes();
+    let password = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
     let encrypted_options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
         .with_deprecated_encryption(&password)
