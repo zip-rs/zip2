@@ -80,3 +80,102 @@ mod end_to_end;
 fn test_end_to_end() {
     end_to_end::end_to_end();
 }
+
+/// Verifies that `ZipCrypto` encryption works on `wasm32` when `getrandom` is enabled
+/// (either directly or transitively via `aes-crypto` / default features).
+#[cfg(feature = "getrandom")]
+#[wasm_bindgen_test]
+fn test_zipcrypto_roundtrip_with_getrandom() {
+    use std::io::{Cursor, Read, Write};
+    use zip::unstable::write::FileOptionsExt;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let password = getrandom::u64()
+        .expect("random password generation")
+        .to_le_bytes();
+    let payload = b"zipcrypto wasm32 roundtrip payload";
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .with_deprecated_encryption(&password)
+        .expect("non-empty password");
+    writer.start_file("encrypted.txt", options).unwrap();
+    writer.write_all(payload).unwrap();
+
+    let mut archive = writer.finish_into_readable().unwrap();
+    let mut file = archive.by_index_decrypt(0, &password).unwrap();
+    let mut decrypted = Vec::new();
+    file.read_to_end(&mut decrypted).unwrap();
+    assert_eq!(decrypted, payload);
+}
+
+/// Verifies that on `wasm32-unknown-unknown` / `wasm32v1-none` without `getrandom`,
+/// attempting `ZipCrypto` encryption returns `UnsupportedArchive` without corrupting
+/// either seekable or streaming writers.
+#[cfg(all(
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+))]
+#[wasm_bindgen_test]
+fn test_zipcrypto_requires_getrandom_without_feature() {
+    use std::io::{Cursor, Read, Write};
+    use zip::result::ZipError;
+    use zip::unstable::write::FileOptionsExt;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    let password = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let encrypted_options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .with_deprecated_encryption(&password)
+        .expect("non-empty password");
+    let plain_options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    // Seekable writer remains usable after rejected ZipCrypto entry.
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let err = writer
+        .start_file("secret.txt", encrypted_options)
+        .expect_err("ZipCrypto should fail without getrandom feature");
+    assert!(
+        matches!(err, ZipError::UnsupportedArchive(_)),
+        "got {err:?}"
+    );
+
+    writer.start_file("plain.txt", plain_options).unwrap();
+    writer.write_all(b"plain data").unwrap();
+    let mut archive = writer.finish_into_readable().unwrap();
+    assert_eq!(archive.len(), 1);
+    let mut content = String::new();
+    archive
+        .by_name("plain.txt")
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "plain data");
+
+    // Streaming writer writes zero partial header bytes and remains usable.
+    let mut stream_writer = ZipWriter::new_stream(Vec::new());
+    let stream_err = stream_writer
+        .start_file("secret.txt", encrypted_options)
+        .expect_err("ZipCrypto should fail without getrandom feature on stream writer");
+    assert!(
+        matches!(stream_err, ZipError::UnsupportedArchive(_)),
+        "got {stream_err:?}"
+    );
+    stream_writer
+        .start_file("plain.txt", plain_options)
+        .unwrap();
+    stream_writer.write_all(b"stream data").unwrap();
+    let buf = stream_writer.finish().unwrap().into_inner();
+    let mut stream_archive = ZipArchive::new(Cursor::new(buf)).unwrap();
+    assert_eq!(stream_archive.len(), 1);
+    let mut stream_content = String::new();
+    stream_archive
+        .by_name("plain.txt")
+        .unwrap()
+        .read_to_string(&mut stream_content)
+        .unwrap();
+    assert_eq!(stream_content, "stream data");
+}
