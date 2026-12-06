@@ -297,9 +297,16 @@ impl ZipFileData {
                     // APPNOTE 4.6.8 and https://libzip.org/specifications/extrafld.txt
                     // If the CRC check fails, this Unicode Comment extra field SHOULD be ignored and
                     // the File Comment field in the header SHOULD be used instead.
+                    // The CRC is over the comment as stored, not as decoded: a non-ASCII CP437 (or
+                    // other legacy) comment, the case this field exists for, decodes to other bytes.
                     // Check if the comment is UTF-8
-                    let crc = *orig_comment_crc
-                        .get_or_insert_with(|| crc32fast::hash(self.file_comment.as_bytes()));
+                    let crc = *orig_comment_crc.get_or_insert_with(|| {
+                        crc32fast::hash(
+                            self.file_comment_raw
+                                .as_deref()
+                                .unwrap_or(self.file_comment.as_bytes()),
+                        )
+                    });
                     if unicode.crc32 == crc
                         && let Ok(comment) = String::from_utf8(unicode.content.to_vec())
                     {
