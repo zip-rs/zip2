@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let file_arg = &args[1];
     let mut sink = DecompressionSink(std::io::sink());
-    let mut reader = CountingReader::new(std::fs::File::open(file_arg)?);
+    let reader = CountingReader::new(std::fs::File::open(file_arg)?);
     let mut archive = ZipArchive::new(reader)?;
     let file_count = archive.len();
     for file_index in 0..archive.len() {
