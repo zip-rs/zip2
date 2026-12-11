@@ -48,6 +48,7 @@ jobs:
       - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # 1.8.3
         with:
           persist-credentials: false
+          lfs: true
       - name: Setup Rust and Cargo
         uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
@@ -59,8 +60,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Install bpftrace
         run: sudo apt-get install bpftrace -y
-      - name: Fetch large archive
-        run: wget -O submissions.zip https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip
       - name: Report sha512sum
         run: sha512sum submissions.zip
       - name: Build examples
