@@ -33,9 +33,26 @@ pub mod read {
 
 /// Types for creating ZIP archives.
 pub mod write {
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     use crate::result::{ZipError, ZipResult};
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     use crate::write::{FileOptionExtension, FileOptions};
     /// Unstable methods for [`FileOptions`].
+    ///
+    /// Requires the `getrandom` feature on `wasm32-unknown-unknown` and `wasm32v1-none`.
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     pub trait FileOptionsExt<'k> {
         /// Write the file with the given password using the deprecated `ZipCrypto` algorithm.
         ///
@@ -47,6 +64,11 @@ pub mod write {
         where
             Self: Sized;
     }
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     impl<'k, 'n, T: FileOptionExtension> FileOptionsExt<'k> for FileOptions<'k, 'n, T> {
         fn with_deprecated_encryption(
             self,

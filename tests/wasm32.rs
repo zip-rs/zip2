@@ -80,3 +80,78 @@ mod end_to_end;
 fn test_end_to_end() {
     end_to_end::end_to_end();
 }
+
+/// Verifies that `ZipCrypto` encryption works on `wasm32` when `getrandom` is enabled
+/// (either directly or transitively via `aes-crypto` / default features).
+#[cfg(feature = "getrandom")]
+#[wasm_bindgen_test]
+fn test_zipcrypto_roundtrip_with_getrandom() {
+    use std::io::{Cursor, Read, Write};
+    use zip::unstable::write::FileOptionsExt;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let password = getrandom::u64()
+        .expect("random password generation")
+        .to_le_bytes();
+    let payload = b"zipcrypto wasm32 roundtrip payload";
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .with_deprecated_encryption(&password)
+        .expect("non-empty password");
+    writer.start_file("encrypted.txt", options).unwrap();
+    writer.write_all(payload).unwrap();
+
+    let mut archive = writer.finish_into_readable().unwrap();
+    let mut file = archive.by_index_decrypt(0, &password).unwrap();
+    let mut decrypted = Vec::new();
+    file.read_to_end(&mut decrypted).unwrap();
+    assert_eq!(decrypted, payload);
+}
+
+/// Verifies that on `wasm32-unknown-unknown` / `wasm32v1-none` without `getrandom`,
+/// plain seekable and streaming archives still round-trip cleanly (`ZipCrypto` writing is
+/// compile-time gated on `getrandom` on these targets).
+#[cfg(all(
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+))]
+#[wasm_bindgen_test]
+fn test_plain_roundtrip_without_getrandom_feature() {
+    use std::io::{Cursor, Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    let plain_options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("plain.txt", plain_options).unwrap();
+    writer.write_all(b"plain data").unwrap();
+    let mut archive = writer.finish_into_readable().unwrap();
+    assert_eq!(archive.len(), 1);
+    let mut content = String::new();
+    archive
+        .by_name("plain.txt")
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "plain data");
+
+    let mut stream_writer = ZipWriter::new_stream(Vec::new());
+    stream_writer
+        .start_file("plain.txt", plain_options)
+        .unwrap();
+    stream_writer.write_all(b"stream data").unwrap();
+    let buf = stream_writer.finish().unwrap().into_inner();
+    let mut stream_archive = ZipArchive::new(Cursor::new(buf)).unwrap();
+    assert_eq!(stream_archive.len(), 1);
+    let mut stream_content = String::new();
+    stream_archive
+        .by_name("plain.txt")
+        .unwrap()
+        .read_to_string(&mut stream_content)
+        .unwrap();
+    assert_eq!(stream_content, "stream data");
+}

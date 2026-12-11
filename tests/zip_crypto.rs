@@ -36,7 +36,14 @@ use std::io::Cursor;
 use zip::result::ZipError;
 
 #[test]
-#[cfg(any(feature = "deflate-flate2", not(feature = "_deflate-any")))]
+#[cfg(all(
+    any(feature = "deflate-flate2", not(feature = "_deflate-any")),
+    not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    ))
+))]
 fn test_encrypt_and_decrypt_file() -> zip::result::ZipResult<()> {
     use std::io::{Read, Write};
     use zip::unstable::write::FileOptionsExt;
@@ -154,7 +161,14 @@ fn test_partial_buffer_read_crypto() {
 }
 
 #[test]
-#[cfg(any(feature = "deflate-flate2", not(feature = "_deflate-any")))]
+#[cfg(all(
+    any(feature = "deflate-flate2", not(feature = "_deflate-any")),
+    not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    ))
+))]
 fn test_zip_crypto_header_randomness() -> zip::result::ZipResult<()> {
     use std::io::{Cursor, Read, Write};
     use zip::DateTime;

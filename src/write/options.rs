@@ -13,6 +13,11 @@ use crate::format::ffi;
 use crate::format::system::System;
 use crate::result::{ZipResult, invalid};
 use crate::write::FileOptionExtension;
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 use crate::zipcrypto::ZipCryptoKeys;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -25,10 +30,29 @@ pub(crate) enum EncryptWith<'k> {
         password: Option<&'k [u8]>,
         salt: Option<crate::aes::AesSalt>,
     },
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     ZipCrypto(ZipCryptoKeys, PhantomData<&'k ()>),
+    #[cfg(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    ))]
+    #[allow(dead_code)]
+    _Uninhabited(core::convert::Infallible, PhantomData<&'k ()>),
 }
 
-#[cfg(feature = "_arbitrary")]
+#[cfg(all(
+    feature = "_arbitrary",
+    not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    ))
+))]
 impl<'a> arbitrary::Arbitrary<'a> for EncryptWith<'a> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         #[cfg(feature = "aes-crypto")]
@@ -369,7 +393,18 @@ impl<'k, 'n, 'a: 'k + 'n> arbitrary::Arbitrary<'a> for FileOptions<'k, 'n, Exten
             last_modified_time: DateTime::arbitrary(u)?,
             permissions: Option::<u32>::arbitrary(u)?,
             large_file: bool::arbitrary(u)?,
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             encrypt_with: Option::<EncryptWith<'_>>::arbitrary(u)?,
+            #[cfg(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            ))]
+            encrypt_with: None,
             alignment: u16::arbitrary(u)?,
             #[cfg(feature = "deflate-zopfli")]
             zopfli_buffer_size: None,
@@ -519,6 +554,11 @@ impl<'k, 'n, T: sealed::FileOptionExtension> FileOptions<'k, 'n, T> {
         self
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     pub(crate) fn with_deprecated_encryption(self, password: &'k [u8]) -> FileOptions<'k, 'n, T> {
         FileOptions {
             encrypt_with: Some(EncryptWith::ZipCrypto(
