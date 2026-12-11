@@ -168,6 +168,9 @@ impl<F> ExtractOptions<F> {
     }
 
     /// Enforce consistency between local file headers and central directory headers during extraction.
+    ///
+    /// The last-modified time of an unencrypted entry may differ between the two headers,
+    /// because it does not change which bytes are read or where they are written.
     #[must_use]
     pub fn enforce_header_consistency(self, enforce: bool) -> Self {
         Self {

@@ -43,10 +43,13 @@ impl<R> ZipStreamReader<R> {
     /// Configure whether to validate consistency between Local File Headers (LFH)
     /// and Central Directory File Headers (CDFH).
     ///
-    /// When enabled, any discrepancy (such as Zip Cloaking / Dual-Header Smuggling attacks
+    /// When enabled, a mismatch in a checked field (such as Zip Cloaking / Dual-Header Smuggling attacks
     /// where an attacker provides different names or hidden files across headers, or an extra
     /// end-of-central-directory record that selects a different directory) will cause the
     /// extraction to abort with [`ZipError::InvalidArchive`].
+    ///
+    /// The last-modified time of an unencrypted entry may differ between the two headers,
+    /// because it does not change which bytes are read or where they are written.
     ///
     /// The headers can only be compared once the central directory, at the end of the stream,
     /// has been read. [`ZipStreamReader::extract`] therefore extracts into a temporary directory

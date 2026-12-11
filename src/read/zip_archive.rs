@@ -948,6 +948,9 @@ impl<R: Read + Seek> ZipArchive<R> {
 
     /// Validates that local file headers match their corresponding central directory headers and
     /// that no local file headers are missing from the central directory.
+    ///
+    /// The last-modified time of an unencrypted entry may differ between the two headers,
+    /// because it does not change which bytes are read or where they are written.
     pub fn validate_header_consistency(&mut self) -> ZipResult<()> {
         if self.shared.has_duplicate_names() {
             return Err(invalid!(
