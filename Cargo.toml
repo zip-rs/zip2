@@ -209,3 +209,5 @@ name = "extract"
 harness = false
 required-features = ["rayon"]
 
+[profile.bench]
+debug = true
