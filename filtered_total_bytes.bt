@@ -1,0 +1,36 @@
+BEGIN { @fd = -1; }
+
+tracepoint:syscalls:sys_enter_openat /pid == cpid/
+{
+    @open_path[tid] = str(args->filename);
+}
+
+tracepoint:syscalls:sys_exit_openat /pid == cpid/
+{
+    if (@open_path[tid] == str($1) && args->ret >= 0) { @fd = args->ret; }
+    delete(@open_path[tid]);
+}
+
+tracepoint:syscalls:sys_enter_close /pid == cpid && args->fd == @fd/
+{
+    @fd = -1;
+}
+
+tracepoint:syscalls:sys_enter_read /pid == cpid && args->fd == @fd/
+{
+    @inread[tid] = 1;
+}
+
+tracepoint:syscalls:sys_exit_read /@inread[tid] == 1/
+{
+    delete(@inread[tid]);
+    @read_calls = count();
+    if (args->ret > 0) { @bytes_read = sum(args->ret); }
+}
+
+tracepoint:syscalls:sys_enter_lseek /pid == cpid && args->fd == @fd/
+{
+    @seek_calls = count();
+}
+
+END { clear(@open_path); clear(@inread); delete(@fd); }

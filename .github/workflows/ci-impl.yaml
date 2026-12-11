@@ -63,7 +63,4 @@ jobs:
         run: cargo build --release --examples --manifest-path ${{ github.workspace }}/Cargo.toml ${{ matrix.feature.flags }}
       - name: Run extract example in bpftrace
         run: |
-          sudo bpftrace -e '
-            tracepoint:syscalls:sys_enter_read /pid == cpid/ { @read_sizes = hist(args->count); @reads = count(); }
-            tracepoint:syscalls:sys_enter_lseek /pid == cpid/ { @lseeks = count(); }' \
-            -c './target/release/examples/extract submissions.zip'
+          sudo bpftrace -c './target/release/examples/extract submissions.zip' filtered_total_bytes.bt submissions.zip
