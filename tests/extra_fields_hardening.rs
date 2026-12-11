@@ -6,11 +6,15 @@ use zip::CompressionMethod;
 use zip::extra_fields::ExtraField;
 use zip::read::{Config, ZipArchive, ZipFile, ZipFileEntry, ZipReadOptions};
 use zip::result::{ZipError, ZipResult};
-use zip::unstable::format::data_descriptor::ZipDataDescriptor;
 use zip::unstable::read::ZipIterable;
 use zip::unstable::stream::{ZipStreamReader, ZipStreamVisitor};
-use zip::unstable::write::FileOptionsExt;
-use zip::write::{FullFileOptions, SimpleFileOptions, ZipWriter};
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
+use zip::write::SimpleFileOptions;
+use zip::write::{FullFileOptions, ZipWriter};
 
 /// Offset past the 32-bit boundary so entries require a ZIP64 relative header offset without
 /// allocating 4 GiB of memory.
@@ -685,8 +689,16 @@ fn f5_add_extra_field_zip64_does_not_emit_duplicate_zip64_blocks() {
 // F6: get_data_descriptor past 4 GiB for small entry must read 16-byte descriptor
 // ============================================================================
 
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 #[test]
 fn f6_data_descriptor_past_4_gib_for_small_entry_reads_32_bit_descriptor() {
+    use zip::unstable::format::data_descriptor::ZipDataDescriptor;
+    use zip::unstable::write::FileOptionsExt;
+
     let shifted = Shifted {
         pos: BASE,
         ..Shifted::default()

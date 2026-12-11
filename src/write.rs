@@ -16,6 +16,11 @@ use crate::format::{ZIP64_BYTES_THR, ZIP64_BYTES_THR_U32, ZIP64_ENTRY_THR};
 use crate::read::{Config, ZipArchive, ZipFile};
 use crate::result::{ZipError, ZipResult, invalid};
 use crate::types::{MIN_VERSION, ZipFileData, ZipRawValues};
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 use crate::write::options::EncryptWith;
 
 use core::default::Default;
@@ -44,6 +49,11 @@ enum MaybeEncrypted<W> {
     Unencrypted(W),
     #[cfg(feature = "aes-crypto")]
     Aes(crate::aes::AesWriter<W>),
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     ZipCrypto(crate::zipcrypto::ZipCryptoWriter<W>),
     /// Placeholder parked inside an idle, cached `flate2::write::DeflateEncoder` between DEFLATE
     /// entries (see [`DeflateCache`]). It discards anything written to it; the only bytes it can
@@ -61,6 +71,11 @@ impl<W: Write> MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => Some(w),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => Some(w.get_ref()),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => Some(w.get_ref()),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => None,
@@ -80,6 +95,11 @@ impl<W: Write> MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => Some(w),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => Some(unsafe { w.get_mut() }),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => Some(w.get_mut()),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => None,
@@ -94,6 +114,11 @@ impl<W> Debug for MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(_) => "Unencrypted",
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(_) => "AES",
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(_) => "ZipCrypto",
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => "Closed",
@@ -107,6 +132,11 @@ impl<W: Write> Write for MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => w.write(buf),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => w.write(buf),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => w.write(buf),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { bytes_written } => {
@@ -127,6 +157,11 @@ impl<W: Write> Write for MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => w.flush(),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => w.flush(),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => w.flush(),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => Ok(()),
@@ -324,6 +359,11 @@ pub use self::options::sealed::FileOptionExtension;
 use crate::CompressionMethod::Stored;
 use crate::result::ZipError::UnsupportedArchive;
 use crate::unstable::path_to_string;
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 use crate::zipcrypto::CHUNK_SIZE;
 pub use zip_writer::ZipWriter;
 
@@ -336,17 +376,6 @@ fn random_zipcrypto_prefix() -> ZipResult<[u8; 10]> {
     let mut prefix = [0u8; 10];
     getrandom::fill(&mut prefix).map_err(|e| invalid!("getrandom returned error: {}", e))?;
     Ok(prefix)
-}
-
-#[cfg(all(
-    target_arch = "wasm32",
-    any(target_os = "unknown", target_os = "none"),
-    not(feature = "getrandom")
-))]
-fn random_zipcrypto_prefix() -> ZipResult<[u8; 10]> {
-    Err(UnsupportedArchive(
-        "ZipCrypto encryption requires the `getrandom` feature on this wasm32 target",
-    ))
 }
 
 #[derive(Default, Debug)]
@@ -838,9 +867,20 @@ impl<W: Write + Seek> ZipWriter<W> {
             file.flags
                 .set(ZipFlags::LanguageEncoding, language_encoding);
         }
-        if (!self.seek_possible || matches!(options.encrypt_with, Some(EncryptWith::ZipCrypto(..))))
-            && file.is_non_dir_based_on_unix_mode()
-        {
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            any(target_os = "unknown", target_os = "none"),
+            not(feature = "getrandom")
+        )))]
+        let needs_data_descriptor =
+            !self.seek_possible || matches!(options.encrypt_with, Some(EncryptWith::ZipCrypto(..)));
+        #[cfg(all(
+            target_arch = "wasm32",
+            any(target_os = "unknown", target_os = "none"),
+            not(feature = "getrandom")
+        ))]
+        let needs_data_descriptor = !self.seek_possible;
+        if needs_data_descriptor && file.is_non_dir_based_on_unix_mode() {
             file.flags |= ZipFlags::UsingDataDescriptor.as_u16();
         }
         // A raw copy of an encrypted entry keeps the encrypted and data descriptor
@@ -850,6 +890,11 @@ impl<W: Write + Seek> ZipWriter<W> {
             file.flags.set(ZipFlags::UsingDataDescriptor, descriptor);
         }
         file.version_made_by = file.version_made_by.max(file.version_needed() as u8);
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            any(target_os = "unknown", target_os = "none"),
+            not(feature = "getrandom")
+        )))]
         let zipcrypto_prefix = match options.encrypt_with {
             Some(EncryptWith::ZipCrypto(..)) => Some(random_zipcrypto_prefix()?),
             _ => None,
@@ -884,6 +929,11 @@ impl<W: Write + Seek> ZipWriter<W> {
                     crate::aes::AesWriter::new_with_options(writer, mode, password, salt)?;
                 self.inner = GenericZipWriter::Storer(MaybeEncrypted::Aes(aeswriter));
             }
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             Some(EncryptWith::ZipCrypto(keys, ..)) => {
                 let prefix =
                     zipcrypto_prefix.ok_or_else(|| invalid!("missing ZipCrypto header prefix"))?;
@@ -1026,6 +1076,11 @@ impl<W: Write + Seek> ZipWriter<W> {
                 GenericZipWriter::Storer(MaybeEncrypted::Aes(writer)) => {
                     MaybeEncrypted::Unencrypted(writer.finish()?)
                 }
+                #[cfg(not(all(
+                    target_arch = "wasm32",
+                    any(target_os = "unknown", target_os = "none"),
+                    not(feature = "getrandom")
+                )))]
                 GenericZipWriter::Storer(MaybeEncrypted::ZipCrypto(writer)) => {
                     MaybeEncrypted::Unencrypted(writer.finish()?)
                 }
@@ -3504,9 +3559,24 @@ mod tests {
     use crate::datetime::DateTime;
     use crate::format::system::System;
     use crate::result::ZipResult;
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     use crate::write::EncryptWith::ZipCrypto;
     use crate::write::SimpleFileOptions;
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     use crate::zipcrypto::ZipCryptoKeys;
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     use core::marker::PhantomData;
     #[cfg(feature = "deflate-flate2")]
     use std::io::Read;
@@ -4299,6 +4369,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     #[test]
     fn remove_encrypted_file() -> ZipResult<()> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -4313,6 +4388,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     #[test]
     fn remove_encrypted_aligned_symlink() -> ZipResult<()> {
         let mut options = SimpleFileOptions::default();
@@ -4864,6 +4944,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     #[allow(deprecated)]
     #[test]
     fn test_fuzz_crash_2024_06_17() -> ZipResult<()> {
@@ -5245,6 +5330,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     #[test]
     fn test_fuzz_crash_2024_06_18a() -> ZipResult<()> {
         use crate::extra_fields::CustomExtraField;
@@ -5447,6 +5537,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     #[test]
     fn abort_after_merging_archive_with_zipcrypto_entry() -> ZipResult<()> {
         use crate::extra_fields::CustomExtraField;
@@ -6087,6 +6182,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     fn decrypted(bytes: Vec<u8>, password: &[u8]) -> ZipResult<Vec<u8>> {
         use std::io::Read;
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
@@ -6096,6 +6196,11 @@ mod tests {
         Ok(contents)
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     #[test]
     fn raw_copy_file_keeps_a_zipcrypto_entry_decryptable() -> ZipResult<()> {
         // The writer gives ZipCrypto a data descriptor and checks the password

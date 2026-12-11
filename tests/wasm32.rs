@@ -112,37 +112,21 @@ fn test_zipcrypto_roundtrip_with_getrandom() {
 }
 
 /// Verifies that on `wasm32-unknown-unknown` / `wasm32v1-none` without `getrandom`,
-/// attempting `ZipCrypto` encryption returns `UnsupportedArchive` without corrupting
-/// either seekable or streaming writers.
+/// plain seekable and streaming archives still round-trip cleanly (`ZipCrypto` writing is
+/// compile-time gated on `getrandom` on these targets).
 #[cfg(all(
     any(target_os = "unknown", target_os = "none"),
     not(feature = "getrandom")
 ))]
 #[wasm_bindgen_test]
-fn test_zipcrypto_requires_getrandom_without_feature() {
+fn test_plain_roundtrip_without_getrandom_feature() {
     use std::io::{Cursor, Read, Write};
-    use zip::result::ZipError;
-    use zip::unstable::write::FileOptionsExt;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-    let password = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-    let encrypted_options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Stored)
-        .with_deprecated_encryption(&password)
-        .expect("non-empty password");
     let plain_options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-    // Seekable writer remains usable after rejected ZipCrypto entry.
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let err = writer
-        .start_file("secret.txt", encrypted_options)
-        .expect_err("ZipCrypto should fail without getrandom feature");
-    assert!(
-        matches!(err, ZipError::UnsupportedArchive(_)),
-        "got {err:?}"
-    );
-
     writer.start_file("plain.txt", plain_options).unwrap();
     writer.write_all(b"plain data").unwrap();
     let mut archive = writer.finish_into_readable().unwrap();
@@ -155,15 +139,7 @@ fn test_zipcrypto_requires_getrandom_without_feature() {
         .unwrap();
     assert_eq!(content, "plain data");
 
-    // Streaming writer writes zero partial header bytes and remains usable.
     let mut stream_writer = ZipWriter::new_stream(Vec::new());
-    let stream_err = stream_writer
-        .start_file("secret.txt", encrypted_options)
-        .expect_err("ZipCrypto should fail without getrandom feature on stream writer");
-    assert!(
-        matches!(stream_err, ZipError::UnsupportedArchive(_)),
-        "got {stream_err:?}"
-    );
     stream_writer
         .start_file("plain.txt", plain_options)
         .unwrap();
