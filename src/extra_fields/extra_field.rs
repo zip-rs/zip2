@@ -176,20 +176,32 @@ impl ExtraField {
                 | Ok(UsedExtraField::AndroidZipAlignment) => ExtraField::DataStreamAlignment(
                     DataStreamAlignment::try_from_reader(reader, extra_field_header_id, len)?,
                 ),
-                _ => {
-                    let mut buf = vec![0u8; len as usize];
-                    if let Err(e) = reader.read_exact(&mut buf) {
-                        if e.kind() == ErrorKind::UnexpectedEof {
-                            return Err(invalid!("Extra field content truncated"));
-                        }
-                        return Err(e.into());
+                #[cfg(not(feature = "aes-crypto"))]
+                Ok(UsedExtraField::AeXEncryption) => {
+                    let mut buf = Vec::new();
+                    reader.by_ref().take(u64::from(len)).read_to_end(&mut buf)?;
+                    if buf.len() < len as usize {
+                        return Err(invalid!("Extra field content truncated"));
                     }
                     ExtraField::Custom(CustomExtraField::new(
                         false,
                         extra_field_header_id,
                         buf.into_boxed_slice(),
                     ))
-                    // Other fields are ignored
+                }
+                Err(()) => {
+                    let mut buf = Vec::new();
+                    reader.by_ref().take(u64::from(len)).read_to_end(&mut buf)?;
+                    if buf.len() < len as usize {
+                        // Declared length overruns the remaining extra data. Stop
+                        // parsing and keep the entry, as for a truncated unrecognized id.
+                        return Ok(None);
+                    }
+                    ExtraField::Custom(CustomExtraField::new(
+                        false,
+                        extra_field_header_id,
+                        buf.into_boxed_slice(),
+                    ))
                 }
             };
         Ok(Some(parsed_extra_field))
@@ -441,5 +453,30 @@ mod tests {
             ExtraField::DataStreamAlignment(ref dsa)
                 if dsa.header_id() == 0xd935 && dsa.alignment() == 4 && dsa.pad_len() == 6
         ));
+    }
+
+    #[test]
+    fn truncated_aex_extra_field_errors() {
+        let buff = [0x01, 0x99, 0x07, 0x00, 0x01, 0x00];
+        let err = ExtraFields::parse(&buff[..], &PlaceHolderBlock, true).unwrap_err();
+        #[cfg(not(feature = "aes-crypto"))]
+        assert!(matches!(err, crate::result::ZipError::InvalidArchive(_)));
+        #[cfg(feature = "aes-crypto")]
+        let _ = err;
+    }
+
+    #[test]
+    fn overlong_unrecognized_extra_field_stops_parsing() {
+        // Complete custom field (id 0x1111, "ab"), then unrecognized id 0x9999
+        // whose declared length (0x0fff) overruns the remaining extra data.
+        let buff = [
+            0x11, 0x11, 0x02, 0x00, b'a', b'b', 0x99, 0x99, 0xff, 0x0f, b'c', b'd',
+        ];
+        let extra_fields = ExtraFields::parse(&buff[..], &PlaceHolderBlock, false).unwrap();
+        assert_eq!(extra_fields.inner.len(), 1);
+        assert_eq!(
+            extra_fields.inner[0],
+            ExtraField::Custom(CustomExtraField::new(false, 0x1111, Box::from(&b"ab"[..])))
+        );
     }
 }
