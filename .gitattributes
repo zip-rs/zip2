@@ -3,6 +3,6 @@ tests/data/**/LICENSE.*.txt binary=false
 tests/data/folder/** binary=true
 tests/data/legacy/** binary=true
 fuzz/corpus/** binary=true
-
 tests/data/folder/first.txt text eol=lf
 tests/data/legacy/*.out text eol=crlf
+submissions.zip filter=lfs diff=lfs merge=lfs -text
