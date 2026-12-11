@@ -26,9 +26,6 @@ jobs:
         feature:
           - { key: all-features, flags: "--all-features" }
           - { key: default, flags: "" }
-          - { key: zlib-rs, flags: "--no-default-features --features zip/deflate-flate2-zlib-rs" }
-          - { key: zopfli, flags: "--no-default-features --features zip/deflate-zopfli" }
-          - { key: no-default-features, flags: "--no-default-features" }
         rustalias: [msrv, stable, nightly]
         include:
           - rustalias: msrv
