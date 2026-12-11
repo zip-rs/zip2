@@ -1,10 +1,59 @@
 // Test/example setup uses std::fs::create_dir_all directly.
 #![allow(clippy::disallowed_methods)]
 use core::error::Error;
-use std::fs;
-use std::io;
+use std::hint::black_box;
+use std::io::{copy, Read, Seek, Sink, Write};
 use zip::ZipArchive;
-use zip::result::ZipError;
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+    read_calls: u64,
+    seek_calls: u64,
+}
+
+impl <R> CountingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            read_calls: 0,
+            seek_calls: 0,
+        }
+    }
+}
+
+impl <R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+        let result = self.inner.read(buf)?;
+        self.bytes_read += result as u64;
+        self.read_calls += 1;
+        Ok(result)
+    }
+}
+
+impl <R: Seek> Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64, std::io::Error> {
+        let result = self.inner.seek(pos)?;
+        self.seek_calls += 1;
+        Ok(result)
+    }
+}
+
+    struct DecompressionSink(Sink);
+    impl Write for DecompressionSink {
+        #[inline(always)]
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // Enforce that the decompressed buffer contents are "used"
+            let opaque_buf = black_box(buf);
+            self.0.write(opaque_buf)
+        }
+
+        #[inline(always)]
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
@@ -14,139 +63,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let file_arg = &args[1];
-    if file_arg.contains("..") || file_arg.contains('/') || file_arg.contains('\\') {
-        eprintln!(
-            "Error: invalid filename {:?}. Directory separators and \"..\" are not allowed.",
-            file_arg
-        );
-        return Err("Invalid filename".into());
+    let mut sink = DecompressionSink(std::io::sink());
+    let mut reader = CountingReader::new(std::fs::File::open(file_arg)?);
+    let mut archive = ZipArchive::new(reader)?;
+    let file_count = archive.len();
+    for file_index in 0..archive.len() {
+        copy(&mut archive.by_index(file_index)?, &mut sink)?;
     }
-
-    // Build a path to the archive relative to a safe base directory (current working directory)
-    let base_dir = match std::env::current_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("Error: unable to determine current directory: {e}");
-            return Err("Unable to get the current_dir".into());
-        }
-    };
-
-    let candidate_path = base_dir.join(std::path::Path::new(file_arg));
-
-    // Validate the path without requiring the file to exist
-    let out_root = candidate_path.components().collect::<std::path::PathBuf>();
-    if !out_root.starts_with(&base_dir) {
-        eprintln!(
-            "Error: path {:?} escapes the allowed directory.",
-            candidate_path.display()
-        );
-        return Err("Invalid path".into());
-    }
-
-    let mut archive = match fs::File::open(&out_root)
-        .map_err(ZipError::from)
-        .and_then(ZipArchive::new)
-    {
-        Ok(archive) => archive,
-        Err(e) => {
-            eprintln!(
-                "Error: unable to open archive {:?}: {e}",
-                out_root.display()
-            );
-            return Err(e.into());
-        }
-    };
-
-    let mut some_files_failed = false;
-    for i in 0..archive.len() {
-        let mut file = match archive.by_index(i) {
-            Ok(file) => file,
-            Err(e) => {
-                eprintln!("Error: unable to open file {i} in archive: {e}");
-                some_files_failed = true;
-                continue;
-            }
-        };
-        let out_path = match file.enclosed_name() {
-            Some(path) => path,
-            None => {
-                eprintln!(
-                    "Error: unable to extract file {:?} because it has an invalid path.",
-                    file.name()
-                );
-                some_files_failed = true;
-                continue;
-            }
-        };
-        let comment = file.comment();
-        if !comment.is_empty() {
-            println!("File {i} comment: {comment:?}");
-        }
-        if file.is_dir() {
-            if let Err(e) = fs::create_dir_all(&out_path) {
-                eprintln!(
-                    "Error: unable to extract directory {i} to {:?}: {e}",
-                    out_path.display()
-                );
-                some_files_failed = true;
-                continue;
-            } else {
-                println!("Directory {i} extracted to {:?}", out_path.display());
-            }
-        } else {
-            if let Some(p) = out_path.parent()
-                && !p.exists()
-                && let Err(e) = fs::create_dir_all(p)
-            {
-                eprintln!(
-                    "Error: unable to create parent directory {p:?} of file {}: {e}",
-                    p.display()
-                );
-                some_files_failed = true;
-                continue;
-            }
-            match fs::File::create(&out_path)
-                .and_then(|mut outfile| io::copy(&mut file, &mut outfile))
-            {
-                Ok(bytes_extracted) => {
-                    println!(
-                        "File {} extracted to {:?} ({bytes_extracted} bytes)",
-                        i,
-                        out_path.display(),
-                    );
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Error: unable to extract file {i} to {:?}: {e}",
-                        out_path.display()
-                    );
-                    some_files_failed = true;
-                    continue;
-                }
-            }
-        }
-
-        // Get and Set permissions
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            if let Some(mode) = file.unix_mode()
-                && let Err(e) = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
-            {
-                eprintln!(
-                    "Error: unable to change permissions of file {i} ({:?}): {e}",
-                    out_path.display()
-                );
-                some_files_failed = true;
-            }
-        }
-    }
-
-    if some_files_failed {
-        eprintln!("Error: some files failed to extract; see above errors.");
-        Err("Extraction partially failed".into())
-    } else {
-        Ok(())
-    }
+    let reader = archive.into_inner();
+    println!("Read {} bytes from {} files in {} calls to read() and {} calls to seek().", reader.bytes_read, file_count, reader.read_calls, reader.seek_calls);
+    Ok(())
 }
