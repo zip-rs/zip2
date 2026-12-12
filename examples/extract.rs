@@ -67,8 +67,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let reader = CountingReader::new(std::fs::File::open(file_arg)?);
     let mut archive = ZipArchive::new(reader)?;
     let file_count = archive.len();
-    for file_index in 0..archive.len() {
+    println!("Archive contains {} entries.", file_count);
+    for file_index in 0..file_count {
         copy(&mut archive.by_index(file_index)?, &mut sink)?;
+        if file_index % 100 == 0 {
+            println!("Extracted {} files ({:.2}%)", file_index, file_index as f64 * 100.0 / file_count as f64);
+        }
     }
     let reader = archive.into_inner();
     println!("Read {} bytes from {} files in {} calls to read() and {} calls to seek().", reader.bytes_read, file_count, reader.read_calls, reader.seek_calls);
