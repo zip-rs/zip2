@@ -185,7 +185,10 @@ impl<R: Read + Seek> ZipArchive<R> {
 }
 
 #[inline]
-fn read_variable_length_byte_field<R: Read>(reader: &mut R, len: usize) -> ZipResult<Vec<u8>> {
+fn read_variable_length_byte_field<R: Read + ?Sized>(
+    reader: &mut R,
+    len: usize,
+) -> ZipResult<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -201,8 +204,123 @@ fn read_variable_length_byte_field<R: Read>(reader: &mut R, len: usize) -> ZipRe
     Ok(data)
 }
 
+type DecodedComment = (Box<str>, Option<Box<[u8]>>);
+
+#[inline]
+fn decode_file_comment(is_utf8: bool, comment_slice: &[u8]) -> ZipResult<DecodedComment> {
+    if comment_slice.is_empty() {
+        return Ok((Box::default(), None));
+    }
+    // The raw bytes are kept only when they differ from the decoded comment, which is
+    // when decoding had to build a new string: invalid UTF-8, or non-ASCII CP437.
+    let file_comment = if is_utf8 {
+        String::from_utf8_lossy(comment_slice)
+    } else {
+        comment_slice.from_cp437()?
+    };
+    Ok(match file_comment {
+        std::borrow::Cow::Borrowed(file_comment) => (file_comment.into(), None),
+        std::borrow::Cow::Owned(file_comment) => {
+            (file_comment.into_boxed_str(), Some(comment_slice.into()))
+        }
+    })
+}
+
+/// Parse a central directory entry whose variable-length fields (`[name | extra | comment]`)
+/// are already contiguous in `var_bytes`.
+fn central_header_to_zip_file_from_slice(
+    var_bytes: &[u8],
+    archive_offset: u64,
+    central_header_start: u64,
+    block: ZipCentralEntryBlock,
+) -> ZipResult<(ZipFileData, Box<[u8]>)> {
+    let ZipCentralEntryBlock {
+        version_made_by,
+        flags,
+        compression_method,
+        last_mod_time,
+        last_mod_date,
+        crc32,
+        compressed_size,
+        uncompressed_size,
+        file_name_length,
+        extra_field_length,
+        file_comment_length,
+        external_file_attributes,
+        offset,
+        ..
+    } = block;
+
+    let name_len = usize::from(file_name_length);
+    let extra_len = usize::from(extra_field_length);
+    let comment_len = usize::from(file_comment_length);
+    let extra_end = name_len + extra_len;
+    debug_assert_eq!(var_bytes.len(), extra_end + comment_len);
+
+    let file_name_slice = &var_bytes[..name_len];
+    let extra_slice = &var_bytes[name_len..extra_end];
+    let comment_slice = &var_bytes[extra_end..];
+
+    let is_utf8 = ZipFlags::matching(flags, ZipFlags::LanguageEncoding);
+    let (file_comment, file_comment_raw) = decode_file_comment(is_utf8, comment_slice)?;
+
+    let (version_made_by, system) = System::extract_bytes(version_made_by);
+    let extra_fields = if extra_slice.is_empty() {
+        ExtraFields::default()
+    } else {
+        ExtraFields::parse(extra_slice, &block, false)?
+    };
+
+    let mut result = ZipFileData {
+        system,
+        version_made_by,
+        compression_method: CompressionMethod::parse_from_u16(compression_method),
+        last_modified_time: DateTime::try_from_msdos(last_mod_date, last_mod_time).ok(),
+        crc32,
+        compressed_size: compressed_size.into(),
+        uncompressed_size: uncompressed_size.into(),
+        flags: ZipFileFlags(flags),
+        file_comment,
+        file_comment_raw,
+        header_start: offset.into(),
+        central_header_start,
+        data_start: OnceLock::new(),
+        external_attributes: external_file_attributes,
+        large_file: false,
+        extra_fields,
+        overridden_header_name: None,
+        header_language_encoding: is_utf8,
+    };
+
+    let file_name_raw: Box<[u8]> = if result.extra_fields.inner.is_empty() {
+        file_name_slice.into()
+    } else if result
+        .extra_fields
+        .inner
+        .iter()
+        .any(|f| matches!(f, ExtraField::UnicodePath(_)))
+    {
+        let mut file_name_vec = file_name_slice.to_vec();
+        result.apply_extra_fields(&mut file_name_vec)?;
+        file_name_vec.into_boxed_slice()
+    } else {
+        let mut empty_name = Vec::new();
+        result.apply_extra_fields(&mut empty_name)?;
+        file_name_slice.into()
+    };
+
+    if archive_offset != 0 {
+        result.header_start = result
+            .header_start
+            .checked_add(archive_offset)
+            .ok_or(invalid!("Archive header is too large"))?;
+    }
+
+    Ok((result, file_name_raw))
+}
+
 /// Parse a central directory entry to collect the information for the file.
-fn central_header_to_zip_file_inner<R: Read>(
+fn central_header_to_zip_file_inner<R: Read + ?Sized>(
     reader: &mut R,
     archive_offset: u64,
     central_header_start: u64,
@@ -232,30 +350,25 @@ fn central_header_to_zip_file_inner<R: Read>(
     let is_utf8 = ZipFlags::matching(flags, ZipFlags::LanguageEncoding);
 
     let mut file_name_raw = read_variable_length_byte_field(reader, file_name_length as usize)?;
-    let extra_fields_raw = read_variable_length_byte_field(reader, extra_field_length as usize)?;
-    let (file_comment, file_comment_raw): (Box<str>, _) = if file_comment_length == 0 {
+    let extra_fields_raw = if extra_field_length == 0 {
+        Vec::new()
+    } else {
+        read_variable_length_byte_field(reader, extra_field_length as usize)?
+    };
+    let (file_comment, file_comment_raw) = if file_comment_length == 0 {
         (Box::default(), None)
     } else {
         let file_comment_raw =
             read_variable_length_byte_field(reader, file_comment_length as usize)?;
-        // The raw bytes are kept only when they differ from the decoded comment, which is
-        // when decoding had to build a new string: invalid UTF-8, or non-ASCII CP437.
-        let file_comment = if is_utf8 {
-            String::from_utf8_lossy(&file_comment_raw)
-        } else {
-            file_comment_raw.as_slice().from_cp437()?
-        };
-        match file_comment {
-            std::borrow::Cow::Borrowed(file_comment) => (file_comment.into(), None),
-            std::borrow::Cow::Owned(file_comment) => (
-                file_comment.into_boxed_str(),
-                Some(file_comment_raw.into_boxed_slice()),
-            ),
-        }
+        decode_file_comment(is_utf8, &file_comment_raw)?
     };
 
     let (version_made_by, system) = System::extract_bytes(version_made_by);
-    let extra_fields = ExtraFields::parse(&extra_fields_raw, &block, false)?;
+    let extra_fields = if extra_fields_raw.is_empty() {
+        ExtraFields::default()
+    } else {
+        ExtraFields::parse(&extra_fields_raw, &block, false)?
+    };
     // Construct the result
     let mut result = ZipFileData {
         system,
@@ -275,15 +388,19 @@ fn central_header_to_zip_file_inner<R: Read>(
         large_file: false,
         extra_fields,
         overridden_header_name: None,
-        header_language_encoding: ZipFlags::matching(flags, ZipFlags::LanguageEncoding),
+        header_language_encoding: is_utf8,
     };
-    result.apply_extra_fields(&mut file_name_raw)?;
+    if !result.extra_fields.inner.is_empty() {
+        result.apply_extra_fields(&mut file_name_raw)?;
+    }
 
     // Account for shifted zip offsets.
-    result.header_start = result
-        .header_start
-        .checked_add(archive_offset)
-        .ok_or(invalid!("Archive header is too large"))?;
+    if archive_offset != 0 {
+        result.header_start = result
+            .header_start
+            .checked_add(archive_offset)
+            .ok_or(invalid!("Archive header is too large"))?;
+    }
 
     Ok((result, file_name_raw))
 }

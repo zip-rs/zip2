@@ -54,6 +54,9 @@ impl ExtraFields {
         block: &B,
         is_local_header: bool,
     ) -> ZipResult<Self> {
+        if buff.is_empty() {
+            return Ok(Self::default());
+        }
         let mut reader = Cursor::new(buff);
         let mut extra_fields = Vec::new();
         while (reader.position() as usize) < buff.len() {

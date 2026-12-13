@@ -285,7 +285,13 @@ impl<R: Read + Seek> ZipArchive<R> {
                 ));
             }
 
-            match Self::read_central_header(&info, config, reader, &mut cd_chains) {
+            match Self::read_central_header(
+                &info,
+                config,
+                reader,
+                &mut cd_chains,
+                !cde.central_directory_abuts_end(),
+            ) {
                 Ok(shared) => {
                     let zip64_extensible_data_sector = if let Some(eocd64) = cde.eocd64 {
                         eocd64.data.zip64_extensible_data_sector
@@ -314,18 +320,28 @@ impl<R: Read + Seek> ZipArchive<R> {
 
     /// Decodes the header at `central_header_start`, where `reader` must be positioned. The
     /// returned entry's local header offset isn't shifted by the archive offset yet.
-    fn read_one_central_header(
-        reader: &mut R,
+    fn read_one_central_header<B: Read + ?Sized>(
+        reader: &mut B,
         central_header_start: u64,
     ) -> ZipResult<(Box<[u8]>, ZipFileData, u64)> {
         let block = ZipCentralEntryBlock::parse(reader)?;
-        let next = central_header_start
-            + (size_of::<Magic>() + size_of::<ZipCentralEntryBlock>()) as u64
+        Self::finish_one_central_header_from_reader(reader, central_header_start, block)
+    }
+
+    fn finish_one_central_header_from_reader<B: Read + ?Sized>(
+        reader: &mut B,
+        central_header_start: u64,
+        block: ZipCentralEntryBlock,
+    ) -> ZipResult<(Box<[u8]>, ZipFileData, u64)> {
+        let entry_len = (size_of::<Magic>() + size_of::<ZipCentralEntryBlock>()) as u64
             + u64::from(block.file_name_length)
             + u64::from(block.extra_field_length)
             + u64::from(block.file_comment_length);
+        let next = central_header_start
+            .checked_add(entry_len)
+            .ok_or_else(|| invalid!("Archive header is too large"))?;
         let (file, file_name_raw) =
-            central_header_to_zip_file_inner(reader, 0, central_header_start, block)?;
+            central_header_to_zip_file_inner(&mut *reader, 0, central_header_start, block)?;
         // Check against this header's position so the result is the same for every candidate.
         if file
             .header_start
@@ -342,7 +358,14 @@ impl<R: Read + Seek> ZipArchive<R> {
         config: Config,
         reader: &mut R,
         cd_chains: &mut CentralDirectoryChains,
+        record_failures: bool,
     ) -> Result<SharedBuilder, ZipError> {
+        use crate::format::blocks::FixedSizeBlock;
+        use std::io::{self, BufRead, BufReader};
+
+        const FIXED_CDFH_SIZE: usize = size_of::<Magic>() + size_of::<ZipCentralEntryBlock>();
+        const MAX_CD_BUF_SIZE: usize = 64 * 1024;
+
         // If the parsed number of files is greater than the offset then
         // something fishy is going on and we shouldn't trust number_of_files.
         // Furthermore, each CDFH requires at least 46 bytes (4 bytes magic + 42 bytes ZipCentralEntryBlock).
@@ -360,43 +383,146 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         // Decode independently of the candidate so later candidates can reuse `cd_chains`.
         let mut files = IndexMap::with_capacity(file_capacity);
-        let mut chain = Vec::with_capacity(file_capacity);
+        let mut chain = if record_failures {
+            Vec::with_capacity(file_capacity)
+        } else {
+            Vec::new()
+        };
+        let mut raw_file_count = 0usize;
         let mut central_header_start = dir_info.directory_start;
         reader.seek(SeekFrom::Start(central_header_start))?;
-        while chain.len() < dir_info.number_of_files {
-            // An earlier candidate dropped these headers; decode them again for this last one.
-            if let Some(run) = cd_chains.runs.get(&central_header_start)
-                && chain.len() + run.valid < dir_info.number_of_files
-            {
-                let run = run.clone();
-                return Err(cd_chains.fail(&chain, run));
+
+        let has_prior_runs = !cd_chains.runs.is_empty();
+
+        // Only buffer read-ahead on an abutting EOCD candidate (`!record_failures`) with no prior
+        // failed candidates and multiple entries:
+        // - Non-abutting candidates (e.g. optimized ZIP layouts whose CD sits before file data, or
+        //   crafted multi-EOCD fallback probes) must not read ahead past the CD or trigger
+        //   read-amplification against `eocd_complexity` budgets.
+        // - Wrapping `reader.take(dir_info.directory_size)` ensures we never read past the CD end.
+        if record_failures
+            || has_prior_runs
+            || dir_info.number_of_files <= 1
+            || dir_info.directory_size == 0
+        {
+            while raw_file_count < dir_info.number_of_files {
+                if has_prior_runs
+                    && let Some(run) = cd_chains.runs.get(&central_header_start)
+                    && raw_file_count + run.valid < dir_info.number_of_files
+                {
+                    let run = run.clone();
+                    return Err(if record_failures {
+                        cd_chains.fail(&chain, run)
+                    } else {
+                        run.error
+                    });
+                }
+                match Self::read_one_central_header(reader, central_header_start) {
+                    Ok((file_name_raw, file, next)) => {
+                        if record_failures {
+                            chain.push(central_header_start);
+                        }
+                        raw_file_count += 1;
+                        files.insert(file_name_raw, file);
+                        central_header_start = next;
+                    }
+                    Err(e) => {
+                        if record_failures {
+                            let failed_here = FailedRun { valid: 0, error: e };
+                            cd_chains
+                                .runs
+                                .insert(central_header_start, failed_here.clone());
+                            return Err(cd_chains.fail(&chain, failed_here));
+                        }
+                        return Err(e);
+                    }
+                }
             }
-            match Self::read_one_central_header(reader, central_header_start) {
-                Ok((file_name_raw, file, next)) => {
-                    chain.push(central_header_start);
-                    files.insert(file_name_raw, file);
-                    central_header_start = next;
+        } else {
+            fn fill_buf_retry<B: Read>(buf_reader: &mut BufReader<B>) -> io::Result<&[u8]> {
+                while buf_reader.buffer().is_empty() {
+                    match buf_reader.fill_buf() {
+                        Ok(_) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => {
-                    let failed_here = FailedRun { valid: 0, error: e };
-                    cd_chains
-                        .runs
-                        .insert(central_header_start, failed_here.clone());
-                    return Err(cd_chains.fail(&chain, failed_here));
-                }
+                Ok(buf_reader.buffer())
+            }
+
+            let buf_cap = usize::try_from(dir_info.directory_size.min(MAX_CD_BUF_SIZE as u64))
+                .unwrap_or(MAX_CD_BUF_SIZE);
+            let mut buf_reader =
+                BufReader::with_capacity(buf_cap, (&mut *reader).take(dir_info.directory_size));
+
+            while raw_file_count < dir_info.number_of_files {
+                let (file_name_raw, file, next) = match fill_buf_retry(&mut buf_reader) {
+                    Err(e) => return Err(ZipError::Io(e)),
+                    Ok(avail) if avail.len() >= FIXED_CDFH_SIZE => {
+                        let block = ZipCentralEntryBlock::parse_from_slice(avail)?;
+                        let var_len = usize::from(block.file_name_length)
+                            + usize::from(block.extra_field_length)
+                            + usize::from(block.file_comment_length);
+                        let entry_len = FIXED_CDFH_SIZE + var_len;
+                        if entry_len <= avail.len() {
+                            let var_bytes = &avail[FIXED_CDFH_SIZE..entry_len];
+                            let res = central_header_start
+                                .checked_add(entry_len as u64)
+                                .ok_or_else(|| invalid!("Archive header is too large"))
+                                .and_then(|next| {
+                                    super::central_header_to_zip_file_from_slice(
+                                        var_bytes,
+                                        0,
+                                        central_header_start,
+                                        block,
+                                    )
+                                    .and_then(
+                                        |(file, file_name_raw)| {
+                                            if file
+                                                .header_start
+                                                .checked_add(central_header_start)
+                                                .is_none()
+                                            {
+                                                return Err(invalid!(
+                                                    "Archive header is too large"
+                                                ));
+                                            }
+                                            Ok((file_name_raw, file, next))
+                                        },
+                                    )
+                                });
+                            buf_reader.consume(entry_len);
+                            res?
+                        } else {
+                            buf_reader.consume(FIXED_CDFH_SIZE);
+                            Self::finish_one_central_header_from_reader(
+                                &mut buf_reader,
+                                central_header_start,
+                                block,
+                            )?
+                        }
+                    }
+                    Ok(_) => Self::read_one_central_header(&mut buf_reader, central_header_start)?,
+                };
+
+                raw_file_count += 1;
+                files.insert(file_name_raw, file);
+                central_header_start = next;
             }
         }
 
-        for file in files.values_mut() {
-            file.header_start = file
-                .header_start
-                .checked_add(dir_info.archive_offset)
-                .ok_or_else(|| invalid!("Archive header is too large"))?;
+        if dir_info.archive_offset != 0 {
+            for file in files.values_mut() {
+                file.header_start = file
+                    .header_start
+                    .checked_add(dir_info.archive_offset)
+                    .ok_or_else(|| invalid!("Archive header is too large"))?;
+            }
         }
 
         Ok(SharedBuilder {
             files,
-            raw_file_count: chain.len(),
+            raw_file_count,
             offset: dir_info.archive_offset,
             dir_start: dir_info.directory_start,
             config,
@@ -1579,5 +1705,73 @@ mod tests {
         // 4. Directory trailing slash mismatch:
         assert_unicode_path_consistency("folder/", "folder", false);
         assert_unicode_path_consistency("folder", "folder/", false);
+    }
+
+    #[test]
+    fn buffered_cd_handles_chunk_boundaries_extra_fields_and_comments() {
+        use crate::ZipReadOptions;
+        use crate::read::Config;
+        use crate::unstable::read::ZipIterable;
+        use crate::write::{FullFileOptions, ZipWriter};
+        use std::io::{Cursor, Read};
+
+        // > 70 KiB central directory (or > 5 KiB under Miri) so entries straddle the BufReader boundary.
+        #[cfg(miri)]
+        const COUNT: usize = 70;
+        #[cfg(not(miri))]
+        const COUNT: usize = 900;
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..COUNT {
+            let name = format!("dir_{:02}/entry_{:04}.txt", i % 16, i);
+            let mut opts = FullFileOptions::default()
+                .compression_method(crate::CompressionMethod::Stored)
+                .with_extended_timestamp(Some(1_700_000_000 + i as u32), None, None)
+                .unwrap();
+            if i % 3 == 0 {
+                opts = opts.with_file_comment(format!("comment #{i} — café"));
+            }
+            if i % 5 == 0 {
+                let target_name = format!("dir_{:02}/unicode_{:04}_é.txt", i % 16, i);
+                let mut upath = Vec::with_capacity(5 + target_name.len());
+                upath.push(1u8);
+                upath.extend_from_slice(&crc32fast::hash(name.as_bytes()).to_le_bytes());
+                upath.extend_from_slice(target_name.as_bytes());
+                opts.add_extra_field(0x7075, upath, false).unwrap();
+            }
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"ok").unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(archive.len(), COUNT);
+
+        let mut iterable = ZipIterable::try_new(Cursor::new(&bytes), Config::default()).unwrap();
+        let iter_entries: Vec<_> = iterable.files().unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(iter_entries.len(), COUNT);
+
+        for (i, iter_entry) in iter_entries.iter().enumerate() {
+            let mut arch_entry = archive.by_index(i).unwrap();
+            assert_eq!(arch_entry.name().unwrap(), iter_entry.name().unwrap());
+            assert_eq!(arch_entry.comment(), iter_entry.comment());
+            let mut payload = Vec::new();
+            arch_entry.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, b"ok");
+        }
+
+        // Also verify ZipIterableFiles::reader_mut() interleaving restores CD position cleanly.
+        let files = iterable.files().unwrap();
+        for i in 0..10 {
+            let entry = files.next().unwrap().unwrap();
+            let entry_name = entry.name().unwrap().into_owned();
+            let mut content = Vec::new();
+            entry
+                .with_reader(files.reader_mut(), ZipReadOptions::new())
+                .unwrap()
+                .read_to_end(&mut content)
+                .unwrap();
+            assert_eq!(content, b"ok");
+            assert_eq!(entry_name, archive.by_index(i).unwrap().name().unwrap());
+        }
     }
 }
