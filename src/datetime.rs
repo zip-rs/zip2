@@ -2,6 +2,7 @@
 
 use crate::result::DateTimeRangeError;
 use core::fmt;
+use core::num::NonZero;
 
 /// Representation of a moment in time.
 ///
@@ -22,7 +23,7 @@ use core::fmt;
 /// for details.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DateTime {
-    datepart: u16,
+    datepart: NonZero<u16>,
     timepart: u16,
 }
 
@@ -53,7 +54,8 @@ impl arbitrary::Arbitrary<'_> for DateTime {
         let year: u16 = u.int_in_range(1980..=2107)?;
         let month: u16 = u.int_in_range(1..=12)?;
         let day: u16 = u.int_in_range(1..=31)?;
-        let datepart = day | (month << 5) | ((year - 1980) << 9);
+        // SAFETY: `datepart` never becomes zero.
+        let datepart = unsafe { NonZero::new_unchecked(day | (month << 5) | ((year - 1980) << 9)) };
         let hour: u16 = u.int_in_range(0..=23)?;
         let minute: u16 = u.int_in_range(0..=59)?;
         let second: u16 = u.int_in_range(0..=MAX_DOS_SECONDS)?;
@@ -191,7 +193,7 @@ impl fmt::Display for DateTime {
 impl DateTime {
     /// Constructs a default datetime of 1980-01-01 00:00:00.
     pub const DEFAULT: Self = DateTime {
-        datepart: 0b0000_0000_0010_0001,
+        datepart: NonZero::new(0b0000_0000_0010_0001).unwrap(),
         timepart: 0,
     };
 
@@ -252,6 +254,8 @@ impl DateTime {
     /// The caller must ensure the date and time are valid.
     #[must_use]
     pub const unsafe fn from_msdos_unchecked(datepart: u16, timepart: u16) -> DateTime {
+        // SAFETY: this is guaranteed to be safe by the caller.
+        let datepart = unsafe { NonZero::new_unchecked(datepart) };
         DateTime { datepart, timepart }
     }
 
@@ -314,7 +318,12 @@ impl DateTime {
             if day > max_day {
                 return Err(DateTimeRangeError);
             }
-            let datepart = u16::from(day) | (u16::from(month) << 5) | ((year - 1980) << 9);
+            // SAFETY: checked to be valid as DOS/ZIP timestamp.
+            let datepart = unsafe {
+                NonZero::new_unchecked(
+                    u16::from(day) | (u16::from(month) << 5) | ((year - 1980) << 9),
+                )
+            };
             let timepart =
                 (u16::from(second) >> 1) | (u16::from(minute) << 5) | (u16::from(hour) << 11);
             Ok(DateTime { datepart, timepart })
@@ -326,7 +335,7 @@ impl DateTime {
     /// Indicates whether this date and time can be written to a zip archive.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        Self::try_from_msdos(self.datepart, self.timepart).is_ok()
+        Self::try_from_msdos(self.datepart(), self.timepart).is_ok()
     }
 
     /// Gets the time portion of this datetime in the msdos representation
@@ -338,13 +347,13 @@ impl DateTime {
     /// Gets the date portion of this datetime in the msdos representation
     #[must_use]
     pub const fn datepart(&self) -> u16 {
-        self.datepart
+        self.datepart.get()
     }
 
     /// Get the year. There is no epoch, i.e. 2018 will be returned as 2018.
     #[must_use]
     pub const fn year(&self) -> u16 {
-        (self.datepart >> 9) + 1980
+        (self.datepart() >> 9) + 1980
     }
 
     /// Get the month, where 1 = january and 12 = december
@@ -354,7 +363,7 @@ impl DateTime {
     /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn month(&self) -> u8 {
-        ((self.datepart & 0b0000_0001_1110_0000) >> 5) as u8
+        ((self.datepart() & 0b0000_0001_1110_0000) >> 5) as u8
     }
 
     /// Get the day
@@ -364,7 +373,7 @@ impl DateTime {
     /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn day(&self) -> u8 {
-        (self.datepart & 0b0000_0000_0001_1111) as u8
+        (self.datepart() & 0b0000_0000_0001_1111) as u8
     }
 
     /// Get the hour
@@ -616,9 +625,9 @@ mod tests {
         use super::DateTime;
         use time::PrimitiveDateTime;
 
-        // 1980-00-00 00:00:00
+        // 1980-00-01 00:00:00
         assert!(
-            PrimitiveDateTime::try_from(unsafe { DateTime::from_msdos_unchecked(0x0000, 0x0000) })
+            PrimitiveDateTime::try_from(unsafe { DateTime::from_msdos_unchecked(0x0001, 0x0000) })
                 .is_err()
         );
 
@@ -693,10 +702,10 @@ mod tests {
 
                     use crate::DateTime;
 
-                    // 1980-00-00 00:00:00
+                    // 1980-00-01 00:00:00
                     assert!(
                         civil::DateTime::try_from(unsafe {
-                            DateTime::from_msdos_unchecked(0x0000, 0x0000)
+                            DateTime::from_msdos_unchecked(0x0001, 0x0000)
                         })
                         .is_err()
                     );
@@ -749,10 +758,10 @@ mod tests {
         assert_eq!(dt.minute(), 63);
         assert_eq!(dt.second(), 62);
 
-        let dt = unsafe { DateTime::from_msdos_unchecked(0x0000, 0x0000) };
+        let dt = unsafe { DateTime::from_msdos_unchecked(0x0001, 0x0000) };
         assert_eq!(dt.year(), 1980);
         assert_eq!(dt.month(), 0);
-        assert_eq!(dt.day(), 0);
+        assert_eq!(dt.day(), 1);
         assert_eq!(dt.hour(), 0);
         assert_eq!(dt.minute(), 0);
         assert_eq!(dt.second(), 0);
