@@ -108,7 +108,9 @@ impl ExtendedTimestamp {
         // > present without access time, for example.)  TSize should equal
         // > (1 + 4*(number of set bits in Flags)), as the block is currently
         // > defined.
-        if len != 5 && u32::from(len) != 1 + 4 * flags.count_ones() {
+        // Some writers always store the full 13 byte block with fewer flag bits set,
+        // and the reads below already accept that.
+        if len != 5 && len != Self::MAX_LENGTH && u32::from(len) != 1 + 4 * flags.count_ones() {
             return Err(ZipError::Io(std::io::Error::other(format!(
                 "flags and len don't match in extended timestamp field len={len} flags={flags:08b}"
             ))));
@@ -468,6 +470,17 @@ mod tests {
         assert_eq!(result.mod_time(), Some(1 << 24));
         assert_eq!(result.ac_time(), Some(2 << 24));
         assert_eq!(result.cr_time(), Some(3 << 24));
+    }
+
+    #[test]
+    fn full_length_local_header_with_fewer_flags() {
+        let mut cursor = Cursor::new(&[
+            0x01_u8, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ]);
+        let result = ExtendedTimestamp::try_from_reader(&mut cursor, 13, true).unwrap();
+        assert_eq!(result.mod_time(), Some(1));
+        assert_eq!(result.ac_time(), Some(2));
+        assert_eq!(result.cr_time(), Some(3));
     }
 
     #[test]
