@@ -161,9 +161,12 @@ impl<R: Read + Seek> ZipIterable<R> {
 
     /// Validate each entry's local file header against the central directory before yielding it.
     ///
-    /// When enabled, any discrepancy (such as Zip Cloaking / Dual-Header Smuggling attacks,
+    /// When enabled, a mismatch in a checked field (such as Zip Cloaking / Dual-Header Smuggling attacks,
     /// where an attacker provides different names or hidden files across headers) makes that
     /// entry fail with [`ZipError::InvalidArchive`] and stops the pass.
+    ///
+    /// The last-modified time of an unencrypted entry may differ between the two headers,
+    /// because it does not change which bytes are read or where they are written.
     ///
     /// Duplicate names are not treated as an inconsistency: preserving them is the reason this
     /// reader exists. Use [`ZipArchive::validate_header_consistency`] when duplicates must be
