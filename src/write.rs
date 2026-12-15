@@ -604,8 +604,9 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// After a successful write, the file remains open for writing. After a failed write, call
     /// [`ZipWriter::is_writing_file`] to determine if the file remains open.
     ///
-    /// `ZipWriter` makes many small writes. Wrap a [`std::fs::File`] in a [`std::io::BufWriter`],
-    /// and call [`Write::flush`] on the writer that [`ZipWriter::finish`] returns.
+    /// `ZipWriter` makes many small writes when it writes file metadata, such as the headers and
+    /// the central directory. Wrap a [`std::fs::File`] in a [`std::io::BufWriter`], and call
+    /// [`Write::flush`] on the writer that [`ZipWriter::finish`] returns.
     pub fn new(inner: W) -> ZipWriter<W> {
         ZipWriter {
             inner: GenericZipWriter::Storer(MaybeEncrypted::Unencrypted(inner)),
