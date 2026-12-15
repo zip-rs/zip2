@@ -1,6 +1,7 @@
 // See this discussion for further background on why it is done like this:
 // https://github.com/zip-rs/zip/discussions/430
 
+use std::io::Write;
 use zip::result::{ZipError, ZipResult};
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
@@ -38,7 +39,7 @@ fn remove_file(
     // Open a new, empty archive for writing to
     let new_filename = replacement_filename(fname.as_path())?;
     let new_file = std::fs::File::create(&new_filename)?;
-    let mut new_archive = zip::ZipWriter::new(new_file);
+    let mut new_archive = zip::ZipWriter::new(std::io::BufWriter::new(new_file));
 
     // Loop through the original archive:
     //  - Skip the target file
@@ -53,7 +54,7 @@ fn remove_file(
             _ => new_archive.raw_copy_file(file)?,
         }
     }
-    new_archive.finish()?;
+    new_archive.finish()?.flush()?;
 
     drop(archive);
 

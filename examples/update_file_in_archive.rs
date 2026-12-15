@@ -49,7 +49,7 @@ fn update_file(archive_filename: &str, file_to_update: &str, in_place: bool) -> 
     // Open a new, empty archive for writing to
     let new_filename = replacement_filename(&archive_path)?;
     let new_file = std::fs::File::create(&new_filename)?;
-    let mut new_archive = zip::ZipWriter::new(new_file);
+    let mut new_archive = zip::ZipWriter::new(std::io::BufWriter::new(new_file));
 
     // Loop through the original archive:
     //  - Write the target file from some bytes
@@ -69,7 +69,7 @@ fn update_file(archive_filename: &str, file_to_update: &str, in_place: bool) -> 
             _ => new_archive.raw_copy_file(file)?,
         }
     }
-    new_archive.finish()?;
+    new_archive.finish()?.flush()?;
 
     drop(archive);
 
