@@ -26,6 +26,7 @@ fn archive_with_unsupported_compression() -> Vec<u8> {
 }
 
 #[test]
+#[allow(deprecated)]
 fn metadata_is_available_for_unsupported_compression() {
     let mut archive = ZipArchive::new(Cursor::new(archive_with_unsupported_compression())).unwrap();
 
