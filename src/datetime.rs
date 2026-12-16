@@ -23,6 +23,8 @@ use core::num::NonZero;
 /// for details.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DateTime {
+    /// The `datepart` is non zero because the day should be at least 1 and month should be be
+    /// between 1 and 12.
     datepart: NonZero<u16>,
     timepart: u16,
 }
