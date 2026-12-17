@@ -3,6 +3,7 @@
 use crate::CompressionMethod;
 use crate::DateTime;
 use crate::HasZipMetadata;
+use crate::HeaderConsistencyMode;
 use crate::ZIP64_BYTES_THR;
 use crate::ZipReadOptions;
 use crate::format::data_descriptor::ZipDataDescriptor;
@@ -11,8 +12,7 @@ use crate::format::system::System;
 use crate::read::ExtraField;
 use crate::read::extract::RootDirFilter;
 use crate::read::readers::{ZipFileReader, ZipFileSeekReader};
-use crate::result::ZipResult;
-use crate::result::invalid;
+use crate::result::{ZipError, ZipResult, invalid};
 use crate::types::ZipFileData;
 use crate::write::options::SimpleFileOptions;
 
@@ -279,6 +279,29 @@ impl<'a> ZipFileEntry<'a> {
         reader: &'a mut R,
         options: ZipReadOptions<'_>,
     ) -> ZipResult<ZipFile<'a, R>> {
+        match (options.enforce_header_consistency, self.data.is_local_only) {
+            (None, _) => {}
+            (Some(HeaderConsistencyMode::Full), true) => {
+                return Err(ZipError::UnsupportedArchive(
+                    "Header consistency enforcement requires central directory metadata",
+                ));
+            }
+            (
+                Some(HeaderConsistencyMode::LocalOnly | HeaderConsistencyMode::BestAvailable),
+                true,
+            ) => {
+                self.data
+                    .consistency_metadata(&self.file_name_raw, true)
+                    .validate_self_consistency()?;
+            }
+            (Some(HeaderConsistencyMode::LocalOnly), false) => {
+                self.data.validate_local_header_consistency(reader)?;
+            }
+            (Some(HeaderConsistencyMode::BestAvailable | HeaderConsistencyMode::Full), false) => {
+                self.data
+                    .validate_header_consistency(reader, &self.file_name_raw)?;
+            }
+        }
         let limit_reader = self.data.find_content(reader)?;
 
         let reader = self.data.make_reader(limit_reader, options)?;
