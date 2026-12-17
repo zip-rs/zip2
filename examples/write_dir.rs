@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 use zip::{result::ZipError, write::SimpleFileOptions};
 
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -91,7 +92,7 @@ fn zip_dir(
 
     let walkdir = WalkDir::new(src_dir);
 
-    let mut zip = zip::ZipWriter::new(file);
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
     let options = SimpleFileOptions::default()
         .compression_method(method)
         .unix_permissions(0o755);
@@ -139,6 +140,6 @@ fn zip_dir(
             zip.add_directory(path_as_string, options)?;
         }
     }
-    zip.finish()?;
+    zip.finish()?.flush()?;
     Ok(())
 }
