@@ -183,6 +183,14 @@ fn should_preserve_raw_utf8_match_before_later_cp437_decoded_collision() -> Test
 }
 
 #[test]
+fn should_not_decode_valid_utf8_as_cp437() -> TestResult {
+    let zip = archive_with_raw_names(&[("é.txt".as_bytes(), PAYLOAD)], None)?;
+    // The UTF-8 bytes c3 a9 would decode to ├⌐ in CP437.
+    assert_eq!(zip.index_for_name("├⌐.txt"), None);
+    Ok(())
+}
+
+#[test]
 fn should_keep_missing_name_and_path_not_found() -> TestResult {
     let password = fixture_password();
     let mut zip = archive_with_raw_names(&[(b"caf\x82.txt", PAYLOAD)], None)?;

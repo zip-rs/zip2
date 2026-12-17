@@ -1,4 +1,4 @@
-//! Benchmarks for listing ZIP entries with and without an in-memory index.
+//! Benchmarks for listing ZIP entries and looking up names.
 //!
 //! Usage:
 //!
@@ -67,7 +67,24 @@ mod benches {
         });
     }
 
-    criterion_group!(benches, list_zip_archive, list_zip_iterable);
+    fn lookup_cp437(c: &mut Criterion) {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for index in 0..ENTRY_COUNT {
+            let name = [b"caf\x82-".as_slice(), format!("{index:05}.txt").as_bytes()].concat();
+            writer.start_file_with_options(options.name(&name)).unwrap();
+        }
+        let archive = ZipArchive::new(writer.finish().unwrap()).unwrap();
+        let last = format!("café-{:05}.txt", ENTRY_COUNT - 1);
+        c.bench_function("lookup_cp437_last", |b| {
+            b.iter(|| archive.index_for_name(black_box(&last)));
+        });
+        c.bench_function("lookup_cp437_missing", |b| {
+            b.iter(|| archive.index_for_name(black_box("café-99999.txt")));
+        });
+    }
+
+    criterion_group!(benches, list_zip_archive, list_zip_iterable, lookup_cp437);
 }
 
 #[cfg(not(any(miri, target_arch = "wasm32")))]
