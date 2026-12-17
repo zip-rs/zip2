@@ -276,6 +276,7 @@ fn central_header_to_zip_file_inner<R: Read>(
         extra_fields,
         overridden_header_name: None,
         header_language_encoding: ZipFlags::matching(flags, ZipFlags::LanguageEncoding),
+        is_local_only: false,
     };
     result.apply_extra_fields(&mut file_name_raw)?;
 
@@ -292,6 +293,22 @@ fn central_header_to_zip_file_inner<R: Read>(
 pub trait HasZipMetadata {
     /// Get the file metadata
     fn get_metadata(&self) -> &ZipFileData;
+}
+
+/// Level of header consistency validation applied when reading an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeaderConsistencyMode {
+    /// Validate consistency only among fields within the local file header itself (such as
+    /// duplicate ZIP64/UnicodePath/AES extra fields and conflicting Info-ZIP Unicode Path vs.
+    /// main file name metadata), without requiring or comparing a central directory header.
+    LocalOnly,
+    /// Validate full local-versus-central consistency when central directory metadata is
+    /// available, and fall back to [`Self::LocalOnly`] when reading from a local-header-only
+    /// entry or stream (such as [`read_zipfile_from_stream_with_options`]).
+    BestAvailable,
+    /// Require full validation against central directory metadata, returning
+    /// [`ZipError::UnsupportedArchive`] if central directory metadata is unavailable.
+    Full,
 }
 
 /// Options for reading a file from an archive.
@@ -313,8 +330,8 @@ pub struct ZipReadOptions<'a> {
     /// The uncompressed size is not known (streamed entry with a data descriptor), so it
     /// can't bound the output.
     pub(crate) size_unknown: bool,
-    /// Enforce consistency between the local file header and central directory header.
-    pub(crate) enforce_header_consistency: bool,
+    /// Header consistency validation mode when reading an entry.
+    pub(crate) enforce_header_consistency: Option<HeaderConsistencyMode>,
 }
 
 impl<'a> ZipReadOptions<'a> {
@@ -371,9 +388,21 @@ impl<'a> ZipReadOptions<'a> {
     }
 
     /// Enforces that the local file header (LFH) matches the central directory header (CDFH).
+    ///
+    /// Passing `true` selects [`Some(HeaderConsistencyMode::Full)`](HeaderConsistencyMode::Full),
+    /// and passing `false` disables consistency enforcement (`None`). Use
+    /// [`Self::header_consistency_mode`] to select [`HeaderConsistencyMode::LocalOnly`] or
+    /// [`HeaderConsistencyMode::BestAvailable`].
     #[must_use]
     pub fn enforce_header_consistency(mut self, enforce: bool) -> Self {
-        self.enforce_header_consistency = enforce;
+        self.enforce_header_consistency = enforce.then_some(HeaderConsistencyMode::Full);
+        self
+    }
+
+    /// Configures the header consistency validation mode directly.
+    #[must_use]
+    pub const fn header_consistency_mode(mut self, mode: Option<HeaderConsistencyMode>) -> Self {
+        self.enforce_header_consistency = mode;
         self
     }
 }
@@ -465,28 +494,65 @@ impl HeaderConsistencyMetadata<&[u8]> {
 }
 
 impl<T: AsRef<[u8]>> HeaderConsistencyMetadata<T> {
-    /// Validates header identity (filename, UnicodePath, compression method, and flags).
-    pub(crate) fn validate_identity_matches<T2: AsRef<[u8]>>(
-        &self,
-        central: &HeaderConsistencyMetadata<T2>,
-    ) -> ZipResult<()> {
-        if self.has_duplicate_zip64 || central.has_duplicate_zip64 {
+    /// Validates consistency among fields within this single header (without comparing against a
+    /// counterpart header).
+    pub(crate) fn validate_self_consistency(&self) -> ZipResult<()> {
+        if self.has_duplicate_zip64 {
             return Err(invalid!(
                 "header inconsistency detected: duplicate ZIP64 (0x0001) extra field"
             ));
         }
 
-        if self.has_duplicate_upath || central.has_duplicate_upath {
+        if self.has_duplicate_upath {
             return Err(invalid!(
                 "header inconsistency detected: duplicate UnicodePath (0x7075) extra field"
             ));
         }
 
-        if self.has_duplicate_aes || central.has_duplicate_aes {
+        if self.has_duplicate_aes {
             return Err(invalid!(
                 "header inconsistency detected: duplicate AES (0x9901) extra field"
             ));
         }
+
+        if self.name.as_ref().contains(&0)
+            || self
+                .overridden_header_name
+                .as_ref()
+                .is_some_and(|name| name.as_ref().contains(&0))
+        {
+            return Err(invalid!(
+                "header inconsistency detected: filename contains null byte"
+            ));
+        }
+
+        validate_language_encoding_upath(
+            self.has_language_encoding,
+            self.name.as_ref(),
+            self.overridden_header_name.as_ref().map(AsRef::as_ref),
+            self.upath.as_ref().map(AsRef::as_ref),
+        )?;
+
+        if let (Some(upath), Some(overridden_header_name)) =
+            (self.upath.as_ref(), self.overridden_header_name.as_ref())
+        {
+            validate_unicode_path_name(
+                overridden_header_name.as_ref(),
+                upath.as_ref(),
+                self.is_directory,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Validates header identity (filename, UnicodePath, compression method, and flags).
+    pub(crate) fn validate_identity_matches<T2: AsRef<[u8]>>(
+        &self,
+        central: &HeaderConsistencyMetadata<T2>,
+    ) -> ZipResult<()> {
+        self.validate_self_consistency()?;
+        central.validate_self_consistency()?;
 
         let local_effective = self
             .upath
@@ -507,39 +573,6 @@ impl<T: AsRef<[u8]>> HeaderConsistencyMetadata<T> {
             return Err(invalid!(
                 "header inconsistency detected: Local file header filename mismatch (does not match central directory)"
             ));
-        }
-
-        validate_language_encoding_upath(
-            self.has_language_encoding,
-            self.name.as_ref(),
-            self.overridden_header_name.as_ref().map(AsRef::as_ref),
-            self.upath.as_ref().map(AsRef::as_ref),
-        )?;
-        validate_language_encoding_upath(
-            central.has_language_encoding,
-            central.name.as_ref(),
-            central.overridden_header_name.as_ref().map(AsRef::as_ref),
-            central.upath.as_ref().map(AsRef::as_ref),
-        )?;
-
-        if let (Some(upath), Some(overridden_header_name)) =
-            (self.upath.as_ref(), self.overridden_header_name.as_ref())
-        {
-            validate_unicode_path_name(
-                overridden_header_name.as_ref(),
-                upath.as_ref(),
-                self.is_directory && central.is_directory,
-            )?;
-        }
-        if let (Some(upath), Some(overridden_header_name)) = (
-            central.upath.as_ref(),
-            central.overridden_header_name.as_ref(),
-        ) {
-            validate_unicode_path_name(
-                overridden_header_name.as_ref(),
-                upath.as_ref(),
-                self.is_directory && central.is_directory,
-            )?;
         }
 
         if self.compression_method != central.compression_method {

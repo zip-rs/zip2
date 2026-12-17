@@ -11,8 +11,8 @@ use crate::read::magic_finder::{Forward, MagicFinder};
 use crate::read::readers::{ZipFileReader, ZipFileSeekReader};
 use crate::read::zipfile::{ZipFileEntry, ZipFileEntryWithDataDescriptor};
 use crate::read::{
-    ArchiveOffset, CentralDirectoryInfo, ZipFile, ZipFileSeek, ZipReadOptions,
-    central_header_to_zip_file_inner,
+    ArchiveOffset, CentralDirectoryInfo, HeaderConsistencyMode, ZipFile, ZipFileSeek,
+    ZipReadOptions, central_header_to_zip_file_inner,
 };
 use crate::result::{ZipError, ZipResult};
 use crate::types::{FilesByNameMap, ZipFileData};
@@ -929,13 +929,19 @@ impl<R: Read + Seek> ZipArchive<R> {
             .files
             .get_index(file_number)
             .ok_or(ZipError::FileNotFound)?;
-        if options.enforce_header_consistency {
-            if self.shared.has_duplicate_names() {
-                return Err(invalid!(
-                    "header inconsistency detected: duplicate file names in central directory"
-                ));
+        match options.enforce_header_consistency {
+            None => {}
+            Some(HeaderConsistencyMode::LocalOnly) => {
+                data.validate_local_header_consistency(&mut self.reader)?;
             }
-            data.validate_header_consistency(&mut self.reader, file_name_raw)?;
+            Some(HeaderConsistencyMode::BestAvailable | HeaderConsistencyMode::Full) => {
+                if self.shared.has_duplicate_names() {
+                    return Err(invalid!(
+                        "header inconsistency detected: duplicate file names in central directory"
+                    ));
+                }
+                data.validate_header_consistency(&mut self.reader, file_name_raw)?;
+            }
         }
         let limit_reader = data.find_content(&mut self.reader)?;
         let reader = data.make_reader(limit_reader, options)?;

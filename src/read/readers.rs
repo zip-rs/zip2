@@ -191,7 +191,7 @@ impl<R: Read + ?Sized> Read for ZipFileReader<'_, R> {
             ZipFileReader::Compressed(r) => r.read(buf),
             ZipFileReader::CompressedAes(r) => {
                 let n = r.read(buf)?;
-                if n == 0 && !buf.is_empty() {
+                if (n == 0 && !buf.is_empty()) || r.is_at_limit() {
                     self.finish_aes()?;
                 }
                 Ok(n)

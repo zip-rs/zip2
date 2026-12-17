@@ -1403,3 +1403,373 @@ fn test_enforce_header_consistency_blocks_implode_flag_mismatch() {
         );
     }
 }
+
+#[test]
+fn test_zipfile_entry_with_reader_enforces_header_consistency() {
+    use std::io::Seek;
+    use zip::CompressionMethod;
+    use zip::read::{OwnedZipFileEntry, read_zipfile_from_stream};
+    use zip::{HeaderConsistencyMode, ZipReadOptions};
+
+    let mut payload = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(&mut payload);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("cron_worker.sh", stored).unwrap();
+    writer.write_all(b"#!/bin/sh\necho PWNED\n").unwrap();
+    writer.finish().unwrap();
+    let valid_bytes = payload.into_inner();
+
+    // Valid archive: works under Full and BestAvailable from by_index_data, metadata().entry(), and non-zero offset.
+    for mode in [
+        HeaderConsistencyMode::Full,
+        HeaderConsistencyMode::BestAvailable,
+        HeaderConsistencyMode::LocalOnly,
+    ] {
+        let archive = ZipArchive::new(Cursor::new(&valid_bytes)).unwrap();
+        let entry = archive.by_index_data(0).unwrap();
+        let mut body_reader = Cursor::new(&valid_bytes);
+        body_reader.set_position(7);
+        let mut file = entry
+            .with_reader(
+                &mut body_reader,
+                ZipReadOptions::new().header_consistency_mode(Some(mode)),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"#!/bin/sh\necho PWNED\n");
+
+        let meta = archive.metadata();
+        let owned: OwnedZipFileEntry = meta.entry(0).unwrap().into();
+        let mut owned_reader = Cursor::new(&valid_bytes);
+        let mut file = owned
+            .as_ref()
+            .with_reader(
+                &mut owned_reader,
+                ZipReadOptions::new().header_consistency_mode(Some(mode)),
+            )
+            .unwrap();
+        out.clear();
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"#!/bin/sh\necho PWNED\n");
+    }
+
+    // Dual-header filename spoofing in LFH vs CDFH.
+    let mut spoofed_name_bytes = valid_bytes.clone();
+    spoofed_name_bytes[30..44].copy_from_slice(b"benign_doc.pdf");
+    {
+        let archive = ZipArchive::new(Cursor::new(&spoofed_name_bytes)).unwrap();
+
+        // Backward-compatible default and explicit LocalOnly do not reject CDFH-vs-LFH divergence.
+        for opts in [
+            ZipReadOptions::default(),
+            ZipReadOptions::new().header_consistency_mode(Some(HeaderConsistencyMode::LocalOnly)),
+        ] {
+            let mut reader = Cursor::new(&spoofed_name_bytes);
+            let mut file = archive
+                .by_index_data(0)
+                .unwrap()
+                .with_reader(&mut reader, opts)
+                .unwrap();
+            let mut out = Vec::new();
+            file.read_to_end(&mut out).unwrap();
+            assert_eq!(out, b"#!/bin/sh\necho PWNED\n");
+        }
+
+        // Full and BestAvailable enforce CDFH-vs-LFH consistency and restore cursor on failure.
+        for opts in [
+            ZipReadOptions::new().enforce_header_consistency(true),
+            ZipReadOptions::new()
+                .header_consistency_mode(Some(HeaderConsistencyMode::BestAvailable)),
+        ] {
+            let mut strict_reader = Cursor::new(&spoofed_name_bytes);
+            strict_reader.set_position(5);
+            let err = archive
+                .by_index_data(0)
+                .unwrap()
+                .with_reader(&mut strict_reader, opts.clone())
+                .unwrap_err();
+            assert!(
+                matches!(err, ZipError::InvalidArchive(ref msg) if msg.contains("filename mismatch")),
+                "expected filename mismatch InvalidArchive, got {err:?}"
+            );
+            assert_eq!(strict_reader.stream_position().unwrap(), 5);
+
+            let meta = archive.metadata();
+            let err = meta
+                .entry(0)
+                .unwrap()
+                .with_reader(&mut strict_reader, opts)
+                .unwrap_err();
+            assert!(matches!(err, ZipError::InvalidArchive(_)));
+        }
+    }
+
+    // Local CRC32 mismatch.
+    let mut spoofed_crc_bytes = valid_bytes.clone();
+    spoofed_crc_bytes[14..18].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    {
+        let archive = ZipArchive::new(Cursor::new(&spoofed_crc_bytes)).unwrap();
+        let mut strict_reader = Cursor::new(&spoofed_crc_bytes);
+        let err = archive
+            .by_index_data(0)
+            .unwrap()
+            .with_reader(
+                &mut strict_reader,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ZipError::InvalidArchive(ref msg) if msg.contains("CRC32")),
+            "expected CRC32 InvalidArchive, got {err:?}"
+        );
+    }
+
+    // Streamed entry lacks central directory metadata:
+    // - Full fails closed with UnsupportedArchive
+    // - LocalOnly and BestAvailable validate local-only self-consistency
+    {
+        let mut stream = Cursor::new(&valid_bytes);
+        let file = read_zipfile_from_stream(&mut stream).unwrap().unwrap();
+        let owned: OwnedZipFileEntry = file.entry().into();
+
+        for opts in [
+            ZipReadOptions::default(),
+            ZipReadOptions::new().header_consistency_mode(Some(HeaderConsistencyMode::LocalOnly)),
+            ZipReadOptions::new()
+                .header_consistency_mode(Some(HeaderConsistencyMode::BestAvailable)),
+        ] {
+            let mut body_reader = Cursor::new(&valid_bytes);
+            assert!(owned.as_ref().with_reader(&mut body_reader, opts).is_ok());
+        }
+
+        let mut strict_reader = Cursor::new(&valid_bytes);
+        let err = owned
+            .as_ref()
+            .with_reader(
+                &mut strict_reader,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ZipError::UnsupportedArchive(_)),
+            "expected UnsupportedArchive for local-only entry in Full mode, got {err:?}"
+        );
+    }
+
+    // Local-only entry with spoofed 0x7075 UnicodePath in its LFH must be rejected by
+    // LocalOnly and BestAvailable even after streaming without a central directory.
+    {
+        let mut upath_payload = vec![1u8];
+        upath_payload.extend_from_slice(&crc32fast::hash(b"safe.txt").to_le_bytes());
+        upath_payload.extend_from_slice(b"evil.sh");
+
+        let mut spoofed_local = Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(&mut spoofed_local);
+        let mut opts = stored.into_full_options();
+        opts.add_extra_field(0x7075, upath_payload, false).unwrap();
+        writer.start_file("safe.txt", opts).unwrap();
+        writer.write_all(b"payload").unwrap();
+        writer.finish().unwrap();
+        let spoofed_local_bytes = spoofed_local.into_inner();
+
+        let mut stream = Cursor::new(&spoofed_local_bytes);
+        let file = read_zipfile_from_stream(&mut stream).unwrap().unwrap();
+        let owned: OwnedZipFileEntry = file.entry().into();
+
+        for mode in [
+            HeaderConsistencyMode::LocalOnly,
+            HeaderConsistencyMode::BestAvailable,
+        ] {
+            let mut body_reader = Cursor::new(&spoofed_local_bytes);
+            let err = owned
+                .as_ref()
+                .with_reader(
+                    &mut body_reader,
+                    ZipReadOptions::new().header_consistency_mode(Some(mode)),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ZipError::InvalidArchive(_)),
+                "expected InvalidArchive for local 0x7075 spoofing under {mode:?}, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_read_zipfile_from_stream_with_options_consistency_modes() {
+    use zip::CompressionMethod;
+    use zip::read::read_zipfile_from_stream_with_options;
+    use zip::{HeaderConsistencyMode, ZipReadOptions};
+
+    let mut valid_payload = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(&mut valid_payload);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("a.txt", stored).unwrap();
+    writer.write_all(b"alpha").unwrap();
+    writer.finish().unwrap();
+    let valid_bytes = valid_payload.into_inner();
+
+    let mut empty_payload = Cursor::new(Vec::new());
+    ZipWriter::new(&mut empty_payload).finish().unwrap();
+    let empty_bytes = empty_payload.into_inner();
+
+    // Full mode fails closed before consuming any bytes.
+    for bytes in [valid_bytes.as_slice(), empty_bytes.as_slice(), &[]] {
+        let mut reader = Cursor::new(bytes);
+        let err = read_zipfile_from_stream_with_options(
+            &mut reader,
+            ZipReadOptions::new().enforce_header_consistency(true),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZipError::UnsupportedArchive(_)),
+            "expected UnsupportedArchive, got {err:?}"
+        );
+        assert_eq!(reader.position(), 0);
+    }
+
+    // LocalOnly and BestAvailable stream valid entries cleanly and stop at CD/EOCD.
+    for mode in [
+        HeaderConsistencyMode::LocalOnly,
+        HeaderConsistencyMode::BestAvailable,
+    ] {
+        let opts = ZipReadOptions::new().header_consistency_mode(Some(mode));
+        let mut reader = Cursor::new(valid_bytes.as_slice());
+        let mut file = read_zipfile_from_stream_with_options(&mut reader, opts.clone())
+            .unwrap()
+            .expect("expected entry");
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"alpha");
+        drop(file);
+        assert!(
+            read_zipfile_from_stream_with_options(&mut reader, opts.clone())
+                .unwrap()
+                .is_none()
+        );
+
+        let mut empty_reader = Cursor::new(empty_bytes.as_slice());
+        assert!(
+            read_zipfile_from_stream_with_options(&mut empty_reader, opts)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 1. Conflicting Info-ZIP Unicode Path (0x7075) vs LFH main filename is rejected.
+    let mut upath_payload = vec![1u8];
+    upath_payload.extend_from_slice(&crc32fast::hash(b"safe.txt").to_le_bytes());
+    upath_payload.extend_from_slice(b"evil.sh");
+    let mut upath_archive = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut upath_archive);
+        let mut opts = stored.into_full_options();
+        opts.add_extra_field(0x7075, upath_payload, false).unwrap();
+        writer.start_file("safe.txt", opts).unwrap();
+        writer.write_all(b"payload").unwrap();
+        writer.finish().unwrap();
+    }
+    let upath_bytes = upath_archive.into_inner();
+
+    // 2. Duplicate 0x7075 extra field in LFH is rejected.
+    let mut dup_upath_archive = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut dup_upath_archive);
+        let mut payload1 = vec![1u8];
+        payload1.extend_from_slice(&crc32fast::hash(b"a.txt").to_le_bytes());
+        payload1.extend_from_slice(b"a.txt");
+        let mut opts = stored.into_full_options();
+        opts.add_extra_field(0x7075, payload1.clone(), false)
+            .unwrap();
+        opts.add_extra_field(0x7075, payload1, false).unwrap();
+        writer.start_file("a.txt", opts).unwrap();
+        writer.write_all(b"payload").unwrap();
+        writer.finish().unwrap();
+    }
+    let dup_upath_bytes = dup_upath_archive.into_inner();
+
+    // 3. LanguageEncoding bit set on UTF-8 main name while 0x7075 names something else.
+    let mut lang_upath_archive = Cursor::new(Vec::new());
+    {
+        let main_name = "caf\u{00e9}.txt";
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(&crc32fast::hash(main_name.as_bytes()).to_le_bytes());
+        payload.extend_from_slice("caf\u{00e8}.txt".as_bytes());
+        let mut writer = ZipWriter::new(&mut lang_upath_archive);
+        let mut opts = stored.into_full_options();
+        opts.add_extra_field(0x7075, payload, false).unwrap();
+        writer.start_file(main_name, opts).unwrap();
+        writer.write_all(b"payload").unwrap();
+        writer.finish().unwrap();
+    }
+    let lang_upath_bytes = lang_upath_archive.into_inner();
+
+    // 4. Raw null byte in LFH filename is rejected.
+    let mut nul_name_bytes = valid_bytes.clone();
+    nul_name_bytes[31] = b'\0';
+
+    for (label, bytes) in [
+        ("0x7075 vs main filename", upath_bytes.as_slice()),
+        ("duplicate 0x7075", dup_upath_bytes.as_slice()),
+        ("LanguageEncoding vs 0x7075", lang_upath_bytes.as_slice()),
+        ("NUL byte in LFH name", nul_name_bytes.as_slice()),
+    ] {
+        for mode in [
+            HeaderConsistencyMode::LocalOnly,
+            HeaderConsistencyMode::BestAvailable,
+        ] {
+            let mut reader = Cursor::new(bytes);
+            let err = read_zipfile_from_stream_with_options(
+                &mut reader,
+                ZipReadOptions::new().header_consistency_mode(Some(mode)),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ZipError::InvalidArchive(_)),
+                "{label} must fail with InvalidArchive under {mode:?}, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_ziparchive_by_index_with_options_header_consistency_modes() {
+    use zip::CompressionMethod;
+    use zip::{HeaderConsistencyMode, ZipReadOptions};
+
+    let mut payload = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(&mut payload);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("cron_worker.sh", stored).unwrap();
+    writer.write_all(b"payload").unwrap();
+    writer.finish().unwrap();
+    let mut bytes = payload.into_inner();
+    bytes[30..44].copy_from_slice(b"benign_doc.pdf");
+
+    let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    assert!(
+        archive
+            .by_index_with_options(
+                0,
+                ZipReadOptions::new()
+                    .header_consistency_mode(Some(HeaderConsistencyMode::LocalOnly))
+            )
+            .is_ok()
+    );
+    assert!(
+        archive
+            .by_index_with_options(
+                0,
+                ZipReadOptions::new()
+                    .header_consistency_mode(Some(HeaderConsistencyMode::BestAvailable))
+            )
+            .is_err()
+    );
+    assert!(
+        archive
+            .by_index_with_options(0, ZipReadOptions::new().enforce_header_consistency(true))
+            .is_err()
+    );
+}

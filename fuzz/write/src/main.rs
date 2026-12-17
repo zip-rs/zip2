@@ -143,9 +143,13 @@ fn max_path_len_for(basic: &BasicFileOperation<'_, '_>) -> Option<usize> {
         BasicFileOperation::ShallowCopy(_) | BasicFileOperation::DeepCopy(_) => 5, // trailing "_copy" added
         _ => 0,
     };
+    // `FileOptions::large_file(true)` forces a 20-byte ZIP64 extra field into both headers (see
+    // `Zip64ExtendedInformation::local_header` and `central_header`), on top of the extra fields
+    // counted above.
     let header_overhead = local_entry_len_without_path
         .max(central_entry_len_without_path)
-        .checked_add(suffix_reserve)?;
+        .checked_add(suffix_reserve)?
+        .checked_add(20)?;
     // ZipWriter::start_entry rejects entry_len > u16::MAX.
     usize::from(u16::MAX).checked_sub(header_overhead)
 }

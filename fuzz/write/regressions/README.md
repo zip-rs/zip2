@@ -63,3 +63,7 @@ Replayed by `fuzz/replay.sh` in the `fuzz_regressions` CI job. Each must finish 
   drops trailing bytes when fewer than 4 follow `flags`, so the rewritten central directory shrank by 3 bytes and
   `finalize` zeroed `dir_start` and moved the footer to EOF. Fixed by treating entries with central-directory
   extra fields that shrink on reopen as non-streamable.
+- `large-file-option-central-header-overflow.bin`: found 2026-12-11 (scheduled fuzz run, --no-default-features).
+  `max_path_len_for` did not reserve the 20-byte ZIP64 extra field that `FileOptions::large_file(true)` forces
+  into both headers, so a path truncated to the old limit made the central directory header exceed 64 KiB and
+  `finish` failed. Harness-only fix: reserve those 20 bytes.
