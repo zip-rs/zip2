@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- check a Unicode Comment extra field against the CRC of the raw comment rather than the decoded raw comment ([#1384](https://github.com/zip-rs/zip2/pull/1384))
+- check a Unicode Comment extra field against the CRC of the raw comment rather than the UTF-8 conversion of the raw comment ([#1384](https://github.com/zip-rs/zip2/pull/1384))
 - *(extra_fields)* accept a full length extended timestamp block in a local header with fewer flag bits ([#1404](https://github.com/zip-rs/zip2/pull/1404))
 - *(fuzz)* reserve forced ZIP64 extra field in path limit ([#1396](https://github.com/zip-rs/zip2/pull/1396))
 
