@@ -147,17 +147,18 @@ mod write_tests {
         // Buffer size chosen to be comfortably larger than the small test archive; exact value is not
         // significant as long as it can hold the generated ZIP data.
         const ARCHIVE_BUFFER_SIZE: usize = 2048;
+        let password = getrandom::u64().expect("password generation").to_le_bytes();
 
         let mut buffer = vec![0; ARCHIVE_BUFFER_SIZE];
         let mut archive = zip::write::ZipWriter::new_stream(Cursor::new(&mut buffer));
         archive.start_file(
             "name",
-            zip::write::SimpleFileOptions::default().with_deprecated_encryption(b"password")?,
+            zip::write::SimpleFileOptions::default().with_deprecated_encryption(&password)?,
         )?;
         archive.write_all(b"test")?;
         archive.finish()?;
         let mut archive = zip::ZipArchive::new(Cursor::new(&mut buffer))?;
-        let mut file = archive.by_index_decrypt(0, b"password").unwrap();
+        let mut file = archive.by_index_decrypt(0, &password).unwrap();
         let mut decrypted_file = Vec::new();
         file.read_to_end(&mut decrypted_file)?;
         assert_eq!(decrypted_file, b"test");
@@ -171,11 +172,12 @@ mod write_tests {
         use zip::unstable::write::FileOptionsExt;
         use zip::write::{SimpleFileOptions, ZipWriter};
 
+        let password = getrandom::u64().expect("password generation").to_le_bytes();
         let create_archive = || -> zip::result::ZipResult<Vec<u8>> {
             let mut buffer = Vec::new();
             let mut archive = ZipWriter::new(Cursor::new(&mut buffer));
             let options = SimpleFileOptions::default()
-                .with_deprecated_encryption(b"test_password")?
+                .with_deprecated_encryption(&password)?
                 .last_modified_time(DateTime::from_date_and_time(2025, 1, 1, 0, 0, 0).unwrap());
             archive.start_file("test.txt", options)?;
             archive.write_all(b"deterministic content for randomness test")?;
@@ -189,7 +191,7 @@ mod write_tests {
         // Both archives must decrypt successfully with the correct password
         for archive_bytes in [&archive1, &archive2] {
             let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))?;
-            let mut file = archive.by_index_decrypt(0, b"test_password").unwrap();
+            let mut file = archive.by_index_decrypt(0, &password).unwrap();
             let mut decrypted = Vec::new();
             file.read_to_end(&mut decrypted)?;
             assert_eq!(decrypted, b"deterministic content for randomness test");

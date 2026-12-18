@@ -3991,7 +3991,7 @@ mod tests {
         // as CP437, or every reopen grows it until it overflows the 16-bit length field.
         let mut data = vec![1u8];
         data.extend_from_slice(&crc32fast::hash(b"").to_le_bytes());
-        data.extend_from_slice("Ã©".as_bytes());
+        data.extend_from_slice("é".as_bytes());
         let mut options = FullFileOptions::default();
         options.add_extra_field(0x6375, data.into_boxed_slice(), true)?;
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -3999,7 +3999,7 @@ mod tests {
         let mut bytes = writer.finish()?.into_inner();
         for round in 0..8 {
             let mut archive = ZipArchive::new(Cursor::new(bytes.clone()))?;
-            assert_eq!(archive.by_index(0)?.comment(), "Ã©", "round {round}");
+            assert_eq!(archive.by_index(0)?.comment(), "é", "round {round}");
             bytes = ZipWriter::new_append(Cursor::new(bytes))?
                 .finish()?
                 .into_inner();
@@ -5675,7 +5675,7 @@ mod tests {
     fn raw_copy_file_keeps_an_unflagged_utf8_name_unflagged() -> ZipResult<()> {
         // Valid UTF-8 without the flag, as older Info-ZIP on Linux writes. A Shift-JIS
         // or GBK name can be valid UTF-8 by accident too, so the flag must not be guessed.
-        let name = "cafÃ©.txt".as_bytes();
+        let name = "café.txt".as_bytes();
         let bytes = copied(archive_with_unflagged_name(name)?, |writer, file| {
             writer.raw_copy_file(file)
         })?;
@@ -5687,7 +5687,7 @@ mod tests {
     fn raw_copy_file_keeps_a_flagged_utf8_name_flagged() -> ZipResult<()> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.start_file(
-            "cafÃ©.txt",
+            "café.txt",
             SimpleFileOptions::default().compression_method(Stored),
         )?;
         writer.write_all(b"data")?;
@@ -5695,7 +5695,7 @@ mod tests {
         let bytes = copied(source, |writer, file| writer.raw_copy_file(file))?;
         assert_eq!(
             name_and_language_encoding(bytes)?,
-            ("cafÃ©.txt".as_bytes().to_vec(), true)
+            ("café.txt".as_bytes().to_vec(), true)
         );
         Ok(())
     }
@@ -5734,20 +5734,20 @@ mod tests {
             SimpleFileOptions::default().compression_method(Stored),
         )?;
         writer.write_all(b"data")?;
-        writer.deep_copy_file("plain.txt", "dÃ©jÃ .txt")?;
-        writer.shallow_copy_file("plain.txt", "voilÃ .txt")?;
+        writer.deep_copy_file("plain.txt", "déjà.txt")?;
+        writer.shallow_copy_file("plain.txt", "voilà.txt")?;
         writer.start_file(
-            "cafÃ©.txt",
+            "café.txt",
             SimpleFileOptions::default().compression_method(Stored),
         )?;
         writer.write_all(b"data")?;
-        writer.deep_copy_file("cafÃ©.txt", "cafe.txt")?;
+        writer.deep_copy_file("café.txt", "cafe.txt")?;
         let mut archive = ZipArchive::new(Cursor::new(writer.finish()?.into_inner()))?;
         for (name, language_encoding) in [
             ("plain.txt", false),
-            ("dÃ©jÃ .txt", true),
-            ("voilÃ .txt", true),
-            ("cafÃ©.txt", true),
+            ("déjà.txt", true),
+            ("voilà.txt", true),
+            ("café.txt", true),
             ("cafe.txt", false),
         ] {
             let file = archive.by_name(name)?;
@@ -5921,10 +5921,11 @@ mod tests {
 
         #[test]
         fn remove_encrypted_file() -> ZipResult<()> {
+            let password = getrandom::u64().expect("password generation").to_le_bytes();
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             let first_file_options = SimpleFileOptions::default()
                 .with_alignment(0xFFFF)
-                .with_deprecated_encryption(b"Password");
+                .with_deprecated_encryption(&password);
             writer.start_file("", first_file_options).unwrap();
             writer.abort_file().unwrap();
             let zip = writer.finish().unwrap();
@@ -5935,8 +5936,9 @@ mod tests {
 
         #[test]
         fn remove_encrypted_aligned_symlink() -> ZipResult<()> {
+            let password = getrandom::u64().expect("password generation").to_le_bytes();
             let mut options = SimpleFileOptions::default();
-            options = options.with_deprecated_encryption(b"Password");
+            options = options.with_deprecated_encryption(&password);
             options.alignment = 0xFFFF;
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             writer.add_symlink("", "s\t\0\0ggggg\0\0", options).unwrap();
@@ -6319,13 +6321,14 @@ mod tests {
 
         #[test]
         fn raw_copy_file_keeps_a_zipcrypto_entry_decryptable() -> ZipResult<()> {
+            let password = getrandom::u64().expect("password generation").to_le_bytes();
             // The writer gives ZipCrypto a data descriptor and checks the password
             // against the DOS time's high byte, the shape Info-ZIP's `zip -e` writes.
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             let options = SimpleFileOptions::default()
                 .compression_method(Stored)
                 .last_modified_time(DateTime::from_date_and_time(2024, 5, 6, 13, 26, 52)?)
-                .with_deprecated_encryption(b"Password");
+                .with_deprecated_encryption(&password);
             writer.start_file("secret.txt", options)?;
             writer.write_all(b"secret contents")?;
             let source = ZipArchive::new(Cursor::new(writer.finish()?.into_inner()))?;
@@ -6342,7 +6345,7 @@ mod tests {
                 assert!(flags.is_encrypted(), "rename: {rename}");
                 assert!(flags.is_using_data_descriptor(), "rename: {rename}");
                 assert_eq!(
-                    decrypted(bytes, b"Password")?,
+                    decrypted(bytes, &password)?,
                     b"secret contents",
                     "rename: {rename}"
                 );
