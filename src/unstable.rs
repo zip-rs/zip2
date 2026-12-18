@@ -38,53 +38,49 @@ pub mod write {
         any(target_os = "unknown", target_os = "none"),
         not(feature = "getrandom")
     )))]
-    use crate::result::{ZipError, ZipResult};
-    #[cfg(not(all(
-        target_arch = "wasm32",
-        any(target_os = "unknown", target_os = "none"),
-        not(feature = "getrandom")
-    )))]
-    use crate::write::{FileOptionExtension, FileOptions};
-    /// Unstable methods for [`FileOptions`].
-    ///
-    /// Requires the `getrandom` feature on `wasm32-unknown-unknown` and `wasm32v1-none`.
-    #[cfg(not(all(
-        target_arch = "wasm32",
-        any(target_os = "unknown", target_os = "none"),
-        not(feature = "getrandom")
-    )))]
-    pub trait FileOptionsExt<'k> {
-        /// Write the file with the given password using the deprecated `ZipCrypto` algorithm.
+    mod zipcrypto {
+        use crate::result::{ZipError, ZipResult};
+        use crate::write::{FileOptionExtension, FileOptions};
+
+        /// Unstable methods for [`FileOptions`].
         ///
-        /// <div class="warning">This is not recommended for new archives, as `ZipCrypto` is not
-        /// secure (it can be cracked given 12 bytes of known plaintext after compression). It is
-        /// provided only for backward compatibility with older software that doesn't support
-        /// AES-encrypted archives.</div>
-        fn with_deprecated_encryption(self, password: &'k [u8]) -> ZipResult<Self>
-        where
-            Self: Sized;
-    }
-    #[cfg(not(all(
-        target_arch = "wasm32",
-        any(target_os = "unknown", target_os = "none"),
-        not(feature = "getrandom")
-    )))]
-    impl<'k, 'n, T: FileOptionExtension> FileOptionsExt<'k> for FileOptions<'k, 'n, T> {
-        fn with_deprecated_encryption(
-            self,
-            password: &'k [u8],
-        ) -> ZipResult<FileOptions<'k, 'n, T>> {
-            if password.is_empty() {
-                // Forbid empty passwords to avoid deriving a predictable key from a
-                // fixed, public value. Callers must ensure passwords are non-empty.
-                // This check isn't in with_deprecated_encryption itself because that would also
-                // affect reading.
-                Err(ZipError::InvalidPassword)
-            } else {
-                Ok(self.with_deprecated_encryption(password))
+        /// Requires the `getrandom` feature on `wasm32-unknown-unknown` and `wasm32v1-none`.
+        pub trait FileOptionsExt<'k> {
+            /// Write the file with the given password using the deprecated `ZipCrypto` algorithm.
+            ///
+            /// <div class="warning">This is not recommended for new archives, as `ZipCrypto` is not
+            /// secure (it can be cracked given 12 bytes of known plaintext after compression). It is
+            /// provided only for backward compatibility with older software that doesn't support
+            /// AES-encrypted archives.</div>
+            fn with_deprecated_encryption(self, password: &'k [u8]) -> ZipResult<Self>
+            where
+                Self: Sized;
+        }
+
+        impl<'k, 'n, T: FileOptionExtension> FileOptionsExt<'k> for FileOptions<'k, 'n, T> {
+            fn with_deprecated_encryption(
+                self,
+                password: &'k [u8],
+            ) -> ZipResult<FileOptions<'k, 'n, T>> {
+                if password.is_empty() {
+                    // Forbid empty passwords to avoid deriving a predictable key from a
+                    // fixed, public value. Callers must ensure passwords are non-empty.
+                    // This check isn't in with_deprecated_encryption itself because that would also
+                    // affect reading.
+                    Err(ZipError::InvalidPassword)
+                } else {
+                    Ok(self.with_deprecated_encryption(password))
+                }
             }
         }
     }
+
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
+    pub use zipcrypto::FileOptionsExt;
 }
 
 /// Helper methods for reading unsigned integers in little-endian form.

@@ -91,7 +91,11 @@ impl ZipCryptoKeys {
         plain_byte
     }
 
-    #[allow(dead_code)]
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
     pub(crate) fn encrypt_byte(&mut self, plain_byte: u8) -> u8 {
         let cipher_byte: u8 = self.stream_byte() ^ plain_byte;
         self.update(plain_byte);
