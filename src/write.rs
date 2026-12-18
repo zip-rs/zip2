@@ -3560,6 +3560,7 @@ mod tests {
     use crate::datetime::DateTime;
     use crate::format::system::System;
     use crate::result::ZipResult;
+    use crate::write::SimpleFileOptions;
     #[cfg(feature = "deflate-flate2")]
     use std::io::Read;
     use std::io::{Cursor, Write};
@@ -3938,7 +3939,7 @@ mod tests {
         };
 
         // GB18030
-        // "ä¸­æ–‡" = [214, 208, 206, 196]
+        // "中文" = [214, 208, 206, 196]
         options.name = Some(&[214, 208, 206, 196]);
         writer.start_file_with_options(options).unwrap();
         writer.write_all(b"encoding GB18030").unwrap();
@@ -5601,7 +5602,7 @@ mod tests {
         Ok(())
     }
 
-    /// `è¡¨ç¤ºå†™çœŸ.txt` in Shift-JIS, as Japanese Windows tools store it: no
+    /// `表示写真.txt` in Shift-JIS, as Japanese Windows tools store it: no
     /// language encoding flag, and not valid UTF-8, so [`ZipFile::name`] reads it
     /// as CP437.
     const SHIFT_JIS_NAME: &[u8] = b"\x95\x5c\x8e\xa6\x8e\xca\x90\x5e.txt";
@@ -5703,11 +5704,11 @@ mod tests {
     fn raw_copy_file_rename_flags_a_new_utf8_name() -> ZipResult<()> {
         let bytes = copied(
             archive_with_unflagged_name(SHIFT_JIS_NAME)?,
-            |writer, file| writer.raw_copy_file_rename(file, "å†™çœŸ.txt"),
+            |writer, file| writer.raw_copy_file_rename(file, "写真.txt"),
         )?;
         assert_eq!(
             name_and_language_encoding(bytes)?,
-            ("å†™çœŸ.txt".as_bytes().to_vec(), true)
+            ("写真.txt".as_bytes().to_vec(), true)
         );
         Ok(())
     }
@@ -5758,14 +5759,14 @@ mod tests {
         Ok(())
     }
 
-    /// `å†™çœŸ` in Shift-JIS, as Japanese Windows tools store it: no language
+    /// `写真` in Shift-JIS, as Japanese Windows tools store it: no language
     /// encoding flag, so [`ZipFile::comment`] reads it as CP437.
     const SHIFT_JIS_COMMENT: &[u8] = b"\x8e\xca\x90\x5e";
 
     /// The mojibake [`ZipFile::comment`] returns for [`SHIFT_JIS_COMMENT`]: the Shift-JIS
-    /// bytes `8E CA 90 5E` reinterpreted as CP437 (`Ã„`, `â•©`, `Ã‰`, `^`), then converted to
+    /// bytes `8E CA 90 5E` reinterpreted as CP437 (`Ä`, `╩`, `É`, `^`), then converted to
     /// UTF-8. A copy under a new name stores these UTF-8 bytes, under the language encoding flag.
-    const MOJIBAKE_COMMENT: &str = "Ã„â•©Ã‰^";
+    const MOJIBAKE_COMMENT: &str = "Ä╩É^";
 
     /// One stored entry named `a.txt` whose comment is `comment_raw` with the
     /// language encoding flag clear, made by patching an ASCII placeholder.
@@ -5812,10 +5813,10 @@ mod tests {
             "a.txt",
             FullFileOptions::default()
                 .compression_method(Stored)
-                .with_file_comment("å†™çœŸ"),
+                .with_file_comment("写真"),
         )?;
         let mut archive = ZipArchive::new(writer.finish()?)?;
-        assert_eq!(archive.by_index_raw(0)?.comment_raw(), "å†™çœŸ".as_bytes());
+        assert_eq!(archive.by_index_raw(0)?.comment_raw(), "写真".as_bytes());
         Ok(())
     }
 

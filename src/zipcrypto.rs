@@ -92,7 +92,7 @@ impl ZipCryptoKeys {
     }
 
     #[allow(dead_code)]
-    fn encrypt_byte(&mut self, plain_byte: u8) -> u8 {
+    pub(crate) fn encrypt_byte(&mut self, plain_byte: u8) -> u8 {
         let cipher_byte: u8 = self.stream_byte() ^ plain_byte;
         self.update(plain_byte);
         cipher_byte
