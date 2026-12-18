@@ -16,6 +16,11 @@ use crate::format::{ZIP64_BYTES_THR, ZIP64_BYTES_THR_U32, ZIP64_ENTRY_THR};
 use crate::read::{Config, ZipArchive, ZipFile};
 use crate::result::{ZipError, ZipResult, invalid};
 use crate::types::{MIN_VERSION, ZipFileData, ZipRawValues};
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 use crate::write::options::EncryptWith;
 
 use core::default::Default;
@@ -33,6 +38,12 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 pub(crate) mod options;
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
+pub(crate) mod zipcrypto;
 
 // re-export from types
 pub use crate::write::options::{
@@ -44,7 +55,12 @@ enum MaybeEncrypted<W> {
     Unencrypted(W),
     #[cfg(feature = "aes-crypto")]
     Aes(crate::aes::AesWriter<W>),
-    ZipCrypto(crate::zipcrypto::ZipCryptoWriter<W>),
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
+    ZipCrypto(self::zipcrypto::ZipCryptoWriter<W>),
     /// Placeholder parked inside an idle, cached `flate2::write::DeflateEncoder` between DEFLATE
     /// entries (see [`DeflateCache`]). It discards anything written to it; the only bytes it can
     /// ever receive are the empty final block flate2's `Drop` emits when an idle encoder is
@@ -61,6 +77,11 @@ impl<W: Write> MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => Some(w),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => Some(w.get_ref()),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => Some(w.get_ref()),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => None,
@@ -80,6 +101,11 @@ impl<W: Write> MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => Some(w),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => Some(unsafe { w.get_mut() }),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => Some(w.get_mut()),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => None,
@@ -94,6 +120,11 @@ impl<W> Debug for MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(_) => "Unencrypted",
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(_) => "AES",
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(_) => "ZipCrypto",
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => "Closed",
@@ -107,6 +138,11 @@ impl<W: Write> Write for MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => w.write(buf),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => w.write(buf),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => w.write(buf),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { bytes_written } => {
@@ -127,6 +163,11 @@ impl<W: Write> Write for MaybeEncrypted<W> {
             MaybeEncrypted::Unencrypted(w) => w.flush(),
             #[cfg(feature = "aes-crypto")]
             MaybeEncrypted::Aes(w) => w.flush(),
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             MaybeEncrypted::ZipCrypto(w) => w.flush(),
             #[cfg(feature = "deflate-flate2")]
             MaybeEncrypted::Closed { .. } => Ok(()),
@@ -324,7 +365,6 @@ pub use self::options::sealed::FileOptionExtension;
 use crate::CompressionMethod::Stored;
 use crate::result::ZipError::UnsupportedArchive;
 use crate::unstable::path_to_string;
-use crate::zipcrypto::CHUNK_SIZE;
 pub use zip_writer::ZipWriter;
 
 #[derive(Default, Debug)]
@@ -820,9 +860,20 @@ impl<W: Write + Seek> ZipWriter<W> {
             file.flags
                 .set(ZipFlags::LanguageEncoding, language_encoding);
         }
-        if (!self.seek_possible || matches!(options.encrypt_with, Some(EncryptWith::ZipCrypto(..))))
-            && file.is_non_dir_based_on_unix_mode()
-        {
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            any(target_os = "unknown", target_os = "none"),
+            not(feature = "getrandom")
+        )))]
+        let needs_data_descriptor =
+            !self.seek_possible || matches!(options.encrypt_with, Some(EncryptWith::ZipCrypto(..)));
+        #[cfg(all(
+            target_arch = "wasm32",
+            any(target_os = "unknown", target_os = "none"),
+            not(feature = "getrandom")
+        ))]
+        let needs_data_descriptor = !self.seek_possible;
+        if needs_data_descriptor && file.is_non_dir_based_on_unix_mode() {
             file.flags |= ZipFlags::UsingDataDescriptor.as_u16();
         }
         // A raw copy of an encrypted entry keeps the encrypted and data descriptor
@@ -832,6 +883,23 @@ impl<W: Write + Seek> ZipWriter<W> {
             file.flags.set(ZipFlags::UsingDataDescriptor, descriptor);
         }
         file.version_made_by = file.version_made_by.max(file.version_needed() as u8);
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            any(target_os = "unknown", target_os = "none"),
+            not(feature = "getrandom")
+        )))]
+        let zipcrypto_prefix = match options.encrypt_with {
+            Some(EncryptWith::ZipCrypto(..)) => {
+                fn random_zipcrypto_prefix() -> ZipResult<[u8; 10]> {
+                    let mut prefix = [0u8; 10];
+                    getrandom::fill(&mut prefix)
+                        .map_err(|e| invalid!("getrandom returned error: {}", e))?;
+                    Ok(prefix)
+                }
+                Some(random_zipcrypto_prefix()?)
+            }
+            _ => None,
+        };
         let index = self.insert_file_data(file_name_raw, file)?;
         self.writing_to_file = true;
         let result: ZipResult<()> = {
@@ -862,21 +930,26 @@ impl<W: Write + Seek> ZipWriter<W> {
                     crate::aes::AesWriter::new_with_options(writer, mode, password, salt)?;
                 self.inner = GenericZipWriter::Storer(MaybeEncrypted::Aes(aeswriter));
             }
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none"),
+                not(feature = "getrandom")
+            )))]
             Some(EncryptWith::ZipCrypto(keys, ..)) => {
+                let prefix =
+                    zipcrypto_prefix.ok_or_else(|| invalid!("missing ZipCrypto header prefix"))?;
                 let writer = self.close_writer()?;
                 // With ZipCrypto, we _need_ to use a data descriptor so that
                 // we can initialize the stream properly.
-                let mut zipwriter = crate::zipcrypto::ZipCryptoWriter {
+                let mut zipwriter = self::zipcrypto::ZipCryptoWriter {
                     writer,
                     keys,
-                    buffer: [0u8; CHUNK_SIZE],
+                    buffer: [0u8; self::zipcrypto::CHUNK_SIZE],
                 };
                 self.stats.start = zipwriter.writer.stream_position()?;
                 // crypto_header is counted as part of the data
                 let mut crypto_header = [0u8; 12];
-                let rand_result = getrandom::fill(&mut crypto_header[0..10])
-                    .map_err(|e| invalid!("getrandom returned error: {}", e));
-                self.ok_or_abort_file(rand_result)?;
+                crypto_header[0..10].copy_from_slice(&prefix);
                 let file = &mut self.files[index];
                 // The last two bytes of the header should either be the CRC of
                 // the file _OR_ the last timepart of the last modified time if
@@ -1004,6 +1077,11 @@ impl<W: Write + Seek> ZipWriter<W> {
                 GenericZipWriter::Storer(MaybeEncrypted::Aes(writer)) => {
                     MaybeEncrypted::Unencrypted(writer.finish()?)
                 }
+                #[cfg(not(all(
+                    target_arch = "wasm32",
+                    any(target_os = "unknown", target_os = "none"),
+                    not(feature = "getrandom")
+                )))]
                 GenericZipWriter::Storer(MaybeEncrypted::ZipCrypto(writer)) => {
                     MaybeEncrypted::Unencrypted(writer.finish()?)
                 }
@@ -3482,10 +3560,7 @@ mod tests {
     use crate::datetime::DateTime;
     use crate::format::system::System;
     use crate::result::ZipResult;
-    use crate::write::EncryptWith::ZipCrypto;
     use crate::write::SimpleFileOptions;
-    use crate::zipcrypto::ZipCryptoKeys;
-    use core::marker::PhantomData;
     #[cfg(feature = "deflate-flate2")]
     use std::io::Read;
     use std::io::{Cursor, Write};
@@ -4277,34 +4352,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn remove_encrypted_file() -> ZipResult<()> {
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let first_file_options = SimpleFileOptions::default()
-            .with_alignment(0xFFFF)
-            .with_deprecated_encryption(b"Password");
-        writer.start_file("", first_file_options).unwrap();
-        writer.abort_file().unwrap();
-        let zip = writer.finish().unwrap();
-        let mut writer = ZipWriter::new(zip);
-        writer.start_file("", SimpleFileOptions::default()).unwrap();
-        Ok(())
-    }
-
-    #[test]
-    fn remove_encrypted_aligned_symlink() -> ZipResult<()> {
-        let mut options = SimpleFileOptions::default();
-        options = options.with_deprecated_encryption(b"Password");
-        options.alignment = 0xFFFF;
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        writer.add_symlink("", "s\t\0\0ggggg\0\0", options).unwrap();
-        writer.abort_file().unwrap();
-        let zip = writer.finish().unwrap();
-        let mut writer = ZipWriter::new_append(zip).unwrap();
-        writer.start_file("", SimpleFileOptions::default()).unwrap();
-        Ok(())
-    }
-
     #[cfg(feature = "deflate-zopfli")]
     #[test]
     fn zopfli_empty_write() -> ZipResult<()> {
@@ -4842,202 +4889,6 @@ mod tests {
         Ok(())
     }
 
-    #[allow(deprecated)]
-    #[test]
-    fn test_fuzz_crash_2024_06_17() -> ZipResult<()> {
-        use crate::extra_fields::CustomExtraField;
-
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        writer.set_flush_on_finish_file(false);
-        let sub_writer = {
-            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-            writer.set_flush_on_finish_file(false);
-            let sub_writer = {
-                let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                writer.set_flush_on_finish_file(false);
-                let sub_writer = {
-                    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                    writer.set_flush_on_finish_file(false);
-                    let sub_writer = {
-                        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                        writer.set_flush_on_finish_file(false);
-                        let sub_writer = {
-                            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                            writer.set_flush_on_finish_file(false);
-                            let sub_writer = {
-                                let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                                writer.set_flush_on_finish_file(false);
-                                let sub_writer = {
-                                    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                                    writer.set_flush_on_finish_file(false);
-                                    let sub_writer = {
-                                        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                                        writer.set_flush_on_finish_file(false);
-                                        let sub_writer = {
-                                            let mut writer =
-                                                ZipWriter::new(Cursor::new(Vec::new()));
-                                            writer.set_flush_on_finish_file(false);
-                                            let options = FileOptions {
-                                                compression_method: CompressionMethod::Unsupported(
-                                                    0xFFFF,
-                                                ),
-                                                compression_level: Some(5),
-                                                last_modified_time: DateTime::from_date_and_time(
-                                                    2107, 2, 8, 15, 0, 0,
-                                                )?,
-                                                permissions: None,
-                                                large_file: true,
-                                                encrypt_with: Some(ZipCrypto(
-                                                    ZipCryptoKeys::of(
-                                                        0x63ff, 0xc62d3103, 0xfffe00ea,
-                                                    ),
-                                                    PhantomData,
-                                                )),
-                                                extended_options: ExtendedFileOptions::default(),
-                                                alignment: 255,
-                                                ..Default::default()
-                                            };
-                                            writer.add_symlink_from_path("1\0PK\u{6}\u{6}\u{b}\u{6}\u{6}\u{6}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}\0\0\0\0\0\0\0\0\u{b}\0\0PK\u{1}\u{2},\0\0\0\0\0\0\0\0\0\0\0\u{10}\0\0\0K\u{6}\u{6}\0\0\0\0\0\0\0\0PK\u{2}\u{6}", "", options)?;
-                                            writer = ZipWriter::new_append(
-                                                writer.finish_into_readable()?.into_inner(),
-                                            )?;
-                                            writer
-                                        };
-                                        writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                                        writer = ZipWriter::new_append(
-                                            writer.finish_into_readable()?.into_inner(),
-                                        )?;
-                                        let options = FileOptions {
-                                            compression_method: Stored,
-                                            compression_level: None,
-                                            last_modified_time: DateTime::from_date_and_time(
-                                                1992, 7, 3, 0, 0, 0,
-                                            )?,
-                                            permissions: None,
-                                            large_file: true,
-                                            encrypt_with: None,
-                                            extended_options: ExtendedFileOptions::default(),
-                                            alignment: 43,
-                                            ..Default::default()
-                                        };
-                                        writer.start_file_from_path(
-                                            "\0\0\0\u{3}\0\u{1a}\u{1a}\u{1a}\u{1a}\u{1a}\u{1a}",
-                                            options,
-                                        )?;
-                                        let options = FileOptions {
-                                            compression_method: Stored,
-                                            compression_level: None,
-                                            last_modified_time: DateTime::from_date_and_time(
-                                                2006, 3, 27, 2, 24, 26,
-                                            )?,
-                                            permissions: None,
-                                            large_file: false,
-                                            encrypt_with: None,
-                                            extended_options: ExtendedFileOptions::default(),
-                                            alignment: 26,
-                                            ..Default::default()
-                                        };
-                                        writer.start_file_from_path("\0K\u{6}\u{6}\0PK\u{6}\u{7}PK\u{6}\u{6}\0\0\0\0\0\0\0\0PK\u{2}\u{6}", options)?;
-                                        writer = ZipWriter::new_append(
-                                            writer.finish_into_readable()?.into_inner(),
-                                        )?;
-                                        let options = FileOptions {
-                                            compression_method: Stored,
-                                            compression_level: Some(17),
-                                            last_modified_time: DateTime::from_date_and_time(
-                                                2103, 4, 10, 23, 15, 18,
-                                            )?,
-                                            permissions: Some(3284386755),
-                                            large_file: true,
-                                            encrypt_with: Some(ZipCrypto(
-                                                ZipCryptoKeys::of(
-                                                    0x8888c5bf, 0x88888888, 0xff888888,
-                                                ),
-                                                PhantomData,
-                                            )),
-                                            extended_options: ExtendedFileOptions {
-                                                extra_fields: vec![
-                                                    CustomExtraField::new_from_raw(
-                                                        false,
-                                                        &[3, 0, 1, 0, 255],
-                                                    )
-                                                    .unwrap(),
-                                                    CustomExtraField::new_from_raw(
-                                                        false,
-                                                        &[144, 136, 0, 0],
-                                                    )
-                                                    .unwrap(),
-                                                ]
-                                                .into(),
-                                                file_comment: None,
-                                                validate_extra_fields: false,
-                                                ..Default::default()
-                                            },
-                                            alignment: 0xFFFF,
-                                            ..Default::default()
-                                        };
-                                        writer.add_symlink_from_path("", "\nu", options)?;
-                                        writer = ZipWriter::new_append(writer.finish()?)?;
-                                        writer
-                                    };
-                                    writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                                    writer = ZipWriter::new_append(
-                                        writer.finish_into_readable()?.into_inner(),
-                                    )?;
-                                    writer
-                                };
-                                writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                                writer = ZipWriter::new_append(writer.finish()?)?;
-                                writer
-                            };
-                            writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                            writer =
-                                ZipWriter::new_append(writer.finish_into_readable()?.into_inner())?;
-                            writer.abort_file()?;
-                            let options = FileOptions {
-                                compression_method: CompressionMethod::Unsupported(49603),
-                                compression_level: Some(20),
-                                last_modified_time: DateTime::from_date_and_time(
-                                    2047, 4, 14, 3, 15, 14,
-                                )?,
-                                permissions: Some(3284386755),
-                                large_file: true,
-                                encrypt_with: Some(ZipCrypto(
-                                    ZipCryptoKeys::of(0xc3, 0x0, 0x0),
-                                    PhantomData,
-                                )),
-                                extended_options: ExtendedFileOptions::default(),
-                                alignment: 0,
-                                ..Default::default()
-                            };
-                            writer.add_directory_from_path("", options)?;
-                            writer.deep_copy_file_from_path("/", "")?;
-                            writer.shallow_copy_file_from_path("", "copy")?;
-                            assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
-                            assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
-                            assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
-                            assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
-                            assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
-                            assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
-                            writer
-                        };
-                        writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                        writer
-                    };
-                    writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                    writer
-                };
-                writer.merge_archive(sub_writer.finish_into_readable()?)?;
-                writer
-            };
-            writer.merge_archive(sub_writer.finish_into_readable()?)?;
-            writer
-        };
-        writer.merge_archive(sub_writer.finish_into_readable()?)?;
-        let _ = writer.finish_into_readable()?;
-        Ok(())
-    }
-
     #[test]
     fn test_fuzz_crash_2024_06_17a() -> ZipResult<()> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5223,86 +5074,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_fuzz_crash_2024_06_18a() -> ZipResult<()> {
-        use crate::extra_fields::CustomExtraField;
-
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        writer.set_flush_on_finish_file(false);
-        writer.set_raw_comment(Box::<[u8]>::from([])).unwrap();
-        let sub_writer = {
-            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-            writer.set_flush_on_finish_file(false);
-            let sub_writer = {
-                let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                writer.set_flush_on_finish_file(false);
-                let sub_writer = {
-                    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-                    writer.set_flush_on_finish_file(false);
-                    let options = FullFileOptions {
-                        compression_method: Stored,
-                        compression_level: None,
-                        last_modified_time: DateTime::from_date_and_time(2107, 4, 8, 14, 0, 19)?,
-                        permissions: None,
-                        large_file: false,
-                        encrypt_with: None,
-                        extended_options: ExtendedFileOptions {
-                            extra_fields: vec![
-                                CustomExtraField::new_from_raw(false, &[182, 180, 1, 0, 180])
-                                    .unwrap(),
-                                CustomExtraField::new_from_raw(false, &[182, 74, 0, 0]).unwrap(),
-                                CustomExtraField::new_from_raw(false, &[200, 0, 0, 0]).unwrap(),
-                                CustomExtraField::new_from_raw(false, &[2, 0, 0, 0]).unwrap(),
-                            ]
-                            .into(),
-                            file_comment: None,
-                            validate_extra_fields: false,
-                            ..Default::default()
-                        },
-                        alignment: 1542,
-                        ..Default::default()
-                    };
-                    writer.start_file_from_path("\0\0PK\u{6}\u{6}K\u{6}PK\u{3}\u{4}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}\0\0\0\0\0\0\0\0\u{1}\u{1}\0PK\u{1}\u{2},\0\0\0\0\0\0\0\0\0\0\0P\u{7}\u{4}/.\0KP\0\0;\0\0\0\u{1e}\0\0\0\0\0\0\0\0\0\0\0\0\0", options)?;
-                    let finished = writer.finish_into_readable()?;
-                    assert_eq!(1, finished.file_names().count());
-                    writer = ZipWriter::new_append(finished.into_inner())?;
-                    let options = FullFileOptions {
-                        compression_method: Stored,
-                        compression_level: Some(5),
-                        last_modified_time: DateTime::from_date_and_time(2107, 4, 1, 0, 0, 0)?,
-                        permissions: None,
-                        large_file: false,
-                        encrypt_with: Some(ZipCrypto(
-                            ZipCryptoKeys::of(0x0, 0x62e4b50, 0x100),
-                            PhantomData,
-                        )),
-                        ..Default::default()
-                    };
-                    writer.add_symlink_from_path(
-                        "\0K\u{6}\0PK\u{6}\u{7}PK\u{6}\u{6}\0\0\0\0\0\0\0\0PK\u{2}\u{6}",
-                        "\u{8}\0\0\0\0/\0",
-                        options,
-                    )?;
-                    let finished = writer.finish_into_readable()?;
-                    assert_eq!(2, finished.file_names().count());
-                    writer = ZipWriter::new_append(finished.into_inner())?;
-                    assert_eq!(2, writer.files.len());
-                    writer
-                };
-                let finished = sub_writer.finish_into_readable()?;
-                assert_eq!(2, finished.file_names().count());
-                writer.merge_archive(finished)?;
-                writer = ZipWriter::new_append(writer.finish_into_readable()?.into_inner())?;
-                writer
-            };
-            writer.merge_archive(sub_writer.finish_into_readable()?)?;
-            writer
-        };
-        writer.merge_archive(sub_writer.finish_into_readable()?)?;
-        let _ = writer.finish_into_readable()?;
-        Ok(())
-    }
-
     #[cfg(all(feature = "_bzip2_any", feature = "aes-crypto", not(miri)))]
     #[test]
     fn test_fuzz_crash_2024_06_18b() -> ZipResult<()> {
@@ -5422,83 +5193,6 @@ mod tests {
         assert!(writer.get_raw_comment().starts_with(&[33]));
         let archive = writer.finish_into_readable()?;
         assert!(archive.comment().starts_with(&[33]));
-        Ok(())
-    }
-
-    #[test]
-    fn abort_after_merging_archive_with_zipcrypto_entry() -> ZipResult<()> {
-        use crate::extra_fields::CustomExtraField;
-        use crate::read::read_zipfile_from_stream;
-        use std::io::{Seek, SeekFrom, copy};
-
-        let mut sub_writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let symlink_options = FileOptions::<ExtendedFileOptions> {
-            compression_method: Stored,
-            compression_level: Some(1),
-            last_modified_time: DateTime::from_date_and_time(1986, 6, 1, 0, 0, 10)?,
-            large_file: true,
-            alignment: 33,
-            name: Some(&[0, 9, 0, 75, 76, 5, 1, 0, 0, 0, 71, 0, 0, 84]),
-            ..Default::default()
-        };
-        sub_writer.add_symlink_from_path(
-            "M\u{5}\u{6}\u{12}PK\u{1}\u{2}",
-            "\u{1d}\0KJ\u{6}lllllllllllllllllllllllllllllllllllllllllllllllllllll\u{6}",
-            symlink_options,
-        )?;
-        sub_writer.deep_copy_file_from_path(
-            "M\u{5}\u{6}\u{12}PK\u{1}\u{2}",
-            "\u{1}\0\u{1}PK\u{5}\u{6}$\0\0P\u{1}\u{1}PK\u{5}\u{6}\0\0\0\0",
-        )?;
-        let encrypted_options = FileOptions::<ExtendedFileOptions> {
-            compression_method: Stored,
-            last_modified_time: DateTime::from_date_and_time(2055, 6, 26, 14, 1, 0)?,
-            large_file: true,
-            encrypt_with: Some(ZipCrypto(
-                ZipCryptoKeys::of(0x6054b50, 0, 0x587a37fd),
-                PhantomData,
-            )),
-            extended_options: ExtendedFileOptions {
-                extra_fields: vec![
-                    CustomExtraField::new(true, 40582, [].into()),
-                    CustomExtraField::new(false, 61465, [].into()),
-                    CustomExtraField::new(true, 36850, [229, 229, 76, 214].into()),
-                    CustomExtraField::new(true, 28112, [7].into()),
-                    CustomExtraField::new(false, 45315, [132, 0, 255, 255, 27, 255].into()),
-                    CustomExtraField::new(false, 65282, [40].into()),
-                    CustomExtraField::new(false, 10, [].into()),
-                    CustomExtraField::new(false, 3, [].into()),
-                    CustomExtraField::new(false, 37, [].into()),
-                ]
-                .into(),
-                file_comment: None,
-                validate_extra_fields: false,
-            },
-            alignment: 90,
-            name: Some(&[]),
-            ..Default::default()
-        };
-        sub_writer.start_file_from_path("", encrypted_options)?;
-        let sub_writer = ZipWriter::new_append(sub_writer.finish()?)?;
-
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        writer.merge_archive(sub_writer.finish_into_readable()?)?;
-        writer.abort_file()?;
-        let writer = ZipWriter::new_append(writer.finish()?)?;
-        let mut stream = writer.finish()?;
-        stream.seek(SeekFrom::Start(0))?;
-
-        let mut files_read = 0;
-        loop {
-            let file = match read_zipfile_from_stream(&mut stream) {
-                Ok(Some(file)) => file,
-                Ok(None) | Err(_) => break,
-            };
-            let mut file = file;
-            copy(&mut file, &mut std::io::sink())?;
-            files_read += 1;
-        }
-        assert_eq!(files_read, 2);
         Ok(())
     }
 
@@ -6065,48 +5759,6 @@ mod tests {
         Ok(())
     }
 
-    fn decrypted(bytes: Vec<u8>, password: &[u8]) -> ZipResult<Vec<u8>> {
-        use std::io::Read;
-        let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-        let mut file = archive.by_index_decrypt(0, password)?;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents)?;
-        Ok(contents)
-    }
-
-    #[test]
-    fn raw_copy_file_keeps_a_zipcrypto_entry_decryptable() -> ZipResult<()> {
-        // The writer gives ZipCrypto a data descriptor and checks the password
-        // against the DOS time's high byte, the shape Info-ZIP's `zip -e` writes.
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default()
-            .compression_method(Stored)
-            .last_modified_time(DateTime::from_date_and_time(2024, 5, 6, 13, 26, 52)?)
-            .with_deprecated_encryption(b"Password");
-        writer.start_file("secret.txt", options)?;
-        writer.write_all(b"secret contents")?;
-        let source = ZipArchive::new(Cursor::new(writer.finish()?.into_inner()))?;
-        for rename in [false, true] {
-            let bytes = copied(source.clone(), |writer, file| {
-                if rename {
-                    writer.raw_copy_file_rename(file, "moved.txt")
-                } else {
-                    writer.raw_copy_file(file)
-                }
-            })?;
-            let mut archive = ZipArchive::new(Cursor::new(bytes.clone()))?;
-            let flags = archive.by_index_raw(0)?.flags();
-            assert!(flags.is_encrypted(), "rename: {rename}");
-            assert!(flags.is_using_data_descriptor(), "rename: {rename}");
-            assert_eq!(
-                decrypted(bytes, b"Password")?,
-                b"secret contents",
-                "rename: {rename}"
-            );
-        }
-        Ok(())
-    }
-
     /// `写真` in Shift-JIS, as Japanese Windows tools store it: no language
     /// encoding flag, so [`ZipFile::comment`] reads it as CP437.
     const SHIFT_JIS_COMMENT: &[u8] = b"\x8e\xca\x90\x5e";
@@ -6254,5 +5906,451 @@ mod tests {
         std::io::Read::read_to_end(&mut file, &mut content)?;
         assert_eq!(content, b"Hello TryFrom");
         Ok(())
+    }
+
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    )))]
+    mod zipcrypto_tests {
+        use super::*;
+        use crate::write::EncryptWith::ZipCrypto;
+        use crate::zipcrypto::ZipCryptoKeys;
+        use core::marker::PhantomData;
+
+        #[test]
+        fn remove_encrypted_file() -> ZipResult<()> {
+            let password = getrandom::u64().expect("password generation").to_le_bytes();
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let first_file_options = SimpleFileOptions::default()
+                .with_alignment(0xFFFF)
+                .with_deprecated_encryption(&password);
+            writer.start_file("", first_file_options).unwrap();
+            writer.abort_file().unwrap();
+            let zip = writer.finish().unwrap();
+            let mut writer = ZipWriter::new(zip);
+            writer.start_file("", SimpleFileOptions::default()).unwrap();
+            Ok(())
+        }
+
+        #[test]
+        fn remove_encrypted_aligned_symlink() -> ZipResult<()> {
+            let password = getrandom::u64().expect("password generation").to_le_bytes();
+            let mut options = SimpleFileOptions::default();
+            options = options.with_deprecated_encryption(&password);
+            options.alignment = 0xFFFF;
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer.add_symlink("", "s\t\0\0ggggg\0\0", options).unwrap();
+            writer.abort_file().unwrap();
+            let zip = writer.finish().unwrap();
+            let mut writer = ZipWriter::new_append(zip).unwrap();
+            writer.start_file("", SimpleFileOptions::default()).unwrap();
+            Ok(())
+        }
+
+        #[allow(deprecated)]
+        #[test]
+        fn test_fuzz_crash_2024_06_17() -> ZipResult<()> {
+            use crate::extra_fields::CustomExtraField;
+
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer.set_flush_on_finish_file(false);
+            let sub_writer = {
+                let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                writer.set_flush_on_finish_file(false);
+                let sub_writer = {
+                    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                    writer.set_flush_on_finish_file(false);
+                    let sub_writer = {
+                        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                        writer.set_flush_on_finish_file(false);
+                        let sub_writer = {
+                            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                            writer.set_flush_on_finish_file(false);
+                            let sub_writer = {
+                                let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                                writer.set_flush_on_finish_file(false);
+                                let sub_writer = {
+                                    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                                    writer.set_flush_on_finish_file(false);
+                                    let sub_writer = {
+                                        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                                        writer.set_flush_on_finish_file(false);
+                                        let sub_writer = {
+                                            let mut writer =
+                                                ZipWriter::new(Cursor::new(Vec::new()));
+                                            writer.set_flush_on_finish_file(false);
+                                            let sub_writer = {
+                                                let mut writer =
+                                                    ZipWriter::new(Cursor::new(Vec::new()));
+                                                writer.set_flush_on_finish_file(false);
+                                                let options = FileOptions {
+                                                    compression_method:
+                                                        CompressionMethod::Unsupported(0xFFFF),
+                                                    compression_level: Some(5),
+                                                    last_modified_time:
+                                                        DateTime::from_date_and_time(
+                                                            2107, 2, 8, 15, 0, 0,
+                                                        )?,
+                                                    permissions: None,
+                                                    large_file: true,
+                                                    encrypt_with: Some(ZipCrypto(
+                                                        ZipCryptoKeys::of(
+                                                            0x63ff, 0xc62d3103, 0xfffe00ea,
+                                                        ),
+                                                        PhantomData,
+                                                    )),
+                                                    extended_options: ExtendedFileOptions::default(
+                                                    ),
+                                                    alignment: 255,
+                                                    ..Default::default()
+                                                };
+                                                writer.add_symlink_from_path("1\0PK\u{6}\u{6}\u{b}\u{6}\u{6}\u{6}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}\0\0\0\0\0\0\0\0\u{b}\0\0PK\u{1}\u{2},\0\0\0\0\0\0\0\0\0\0\0\u{10}\0\0\0K\u{6}\u{6}\0\0\0\0\0\0\0\0PK\u{2}\u{6}", "", options)?;
+                                                writer = ZipWriter::new_append(
+                                                    writer.finish_into_readable()?.into_inner(),
+                                                )?;
+                                                writer
+                                            };
+                                            writer.merge_archive(
+                                                sub_writer.finish_into_readable()?,
+                                            )?;
+                                            writer = ZipWriter::new_append(
+                                                writer.finish_into_readable()?.into_inner(),
+                                            )?;
+                                            let options = FileOptions {
+                                                compression_method: Stored,
+                                                compression_level: None,
+                                                last_modified_time: DateTime::from_date_and_time(
+                                                    1992, 7, 3, 0, 0, 0,
+                                                )?,
+                                                permissions: None,
+                                                large_file: true,
+                                                encrypt_with: None,
+                                                extended_options: ExtendedFileOptions::default(),
+                                                alignment: 43,
+                                                ..Default::default()
+                                            };
+                                            writer.start_file_from_path(
+                                                "\0\0\0\u{3}\0\u{1a}\u{1a}\u{1a}\u{1a}\u{1a}\u{1a}",
+                                                options,
+                                            )?;
+                                            let options = FileOptions {
+                                                compression_method: Stored,
+                                                compression_level: None,
+                                                last_modified_time: DateTime::from_date_and_time(
+                                                    2006, 3, 27, 2, 24, 26,
+                                                )?,
+                                                permissions: None,
+                                                large_file: false,
+                                                encrypt_with: None,
+                                                extended_options: ExtendedFileOptions::default(),
+                                                alignment: 26,
+                                                ..Default::default()
+                                            };
+                                            writer.start_file_from_path("\0K\u{6}\u{6}\0PK\u{6}\u{7}PK\u{6}\u{6}\0\0\0\0\0\0\0\0PK\u{2}\u{6}", options)?;
+                                            writer = ZipWriter::new_append(
+                                                writer.finish_into_readable()?.into_inner(),
+                                            )?;
+                                            let options = FileOptions {
+                                                compression_method: Stored,
+                                                compression_level: Some(17),
+                                                last_modified_time: DateTime::from_date_and_time(
+                                                    2103, 4, 10, 23, 15, 18,
+                                                )?,
+                                                permissions: Some(3284386755),
+                                                large_file: true,
+                                                encrypt_with: Some(ZipCrypto(
+                                                    ZipCryptoKeys::of(
+                                                        0x8888c5bf, 0x88888888, 0xff888888,
+                                                    ),
+                                                    PhantomData,
+                                                )),
+                                                extended_options: ExtendedFileOptions {
+                                                    extra_fields: vec![
+                                                        CustomExtraField::new_from_raw(
+                                                            false,
+                                                            &[3, 0, 1, 0, 255],
+                                                        )
+                                                        .unwrap(),
+                                                        CustomExtraField::new_from_raw(
+                                                            false,
+                                                            &[144, 136, 0, 0],
+                                                        )
+                                                        .unwrap(),
+                                                    ]
+                                                    .into(),
+                                                    file_comment: None,
+                                                    validate_extra_fields: false,
+                                                    ..Default::default()
+                                                },
+                                                alignment: 0xFFFF,
+                                                ..Default::default()
+                                            };
+                                            writer.add_symlink_from_path("", "\nu", options)?;
+                                            writer = ZipWriter::new_append(writer.finish()?)?;
+                                            writer
+                                        };
+                                        writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                                        writer = ZipWriter::new_append(
+                                            writer.finish_into_readable()?.into_inner(),
+                                        )?;
+                                        writer
+                                    };
+                                    writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                                    writer = ZipWriter::new_append(writer.finish()?)?;
+                                    writer
+                                };
+                                writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                                writer = ZipWriter::new_append(
+                                    writer.finish_into_readable()?.into_inner(),
+                                )?;
+                                writer.abort_file()?;
+                                let options = FileOptions {
+                                    compression_method: CompressionMethod::Unsupported(49603),
+                                    compression_level: Some(20),
+                                    last_modified_time: DateTime::from_date_and_time(
+                                        2047, 4, 14, 3, 15, 14,
+                                    )?,
+                                    permissions: Some(3284386755),
+                                    large_file: true,
+                                    encrypt_with: Some(ZipCrypto(
+                                        ZipCryptoKeys::of(0xc3, 0x0, 0x0),
+                                        PhantomData,
+                                    )),
+                                    extended_options: ExtendedFileOptions::default(),
+                                    alignment: 0,
+                                    ..Default::default()
+                                };
+                                writer.add_directory_from_path("", options)?;
+                                writer.deep_copy_file_from_path("/", "")?;
+                                writer.shallow_copy_file_from_path("", "copy")?;
+                                assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
+                                assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
+                                assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
+                                assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
+                                assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
+                                assert!(writer.shallow_copy_file_from_path("", "copy").is_err());
+                                writer
+                            };
+                            writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                            writer
+                        };
+                        writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                        writer
+                    };
+                    writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                    writer
+                };
+                writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                writer
+            };
+            writer.merge_archive(sub_writer.finish_into_readable()?)?;
+            let _ = writer.finish_into_readable()?;
+            Ok(())
+        }
+
+        #[test]
+        fn test_fuzz_crash_2024_06_18a() -> ZipResult<()> {
+            use crate::extra_fields::CustomExtraField;
+
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer.set_flush_on_finish_file(false);
+            writer.set_raw_comment(Box::<[u8]>::from([])).unwrap();
+            let sub_writer = {
+                let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                writer.set_flush_on_finish_file(false);
+                let sub_writer = {
+                    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                    writer.set_flush_on_finish_file(false);
+                    let sub_writer = {
+                        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+                        writer.set_flush_on_finish_file(false);
+                        let options = FullFileOptions {
+                            compression_method: Stored,
+                            compression_level: None,
+                            last_modified_time: DateTime::from_date_and_time(
+                                2107, 4, 8, 14, 0, 19,
+                            )?,
+                            permissions: None,
+                            large_file: false,
+                            encrypt_with: None,
+                            extended_options: ExtendedFileOptions {
+                                extra_fields: vec![
+                                    CustomExtraField::new_from_raw(false, &[182, 180, 1, 0, 180])
+                                        .unwrap(),
+                                    CustomExtraField::new_from_raw(false, &[182, 74, 0, 0])
+                                        .unwrap(),
+                                    CustomExtraField::new_from_raw(false, &[200, 0, 0, 0]).unwrap(),
+                                    CustomExtraField::new_from_raw(false, &[2, 0, 0, 0]).unwrap(),
+                                ]
+                                .into(),
+                                file_comment: None,
+                                validate_extra_fields: false,
+                                ..Default::default()
+                            },
+                            alignment: 1542,
+                            ..Default::default()
+                        };
+                        writer.start_file_from_path("\0\0PK\u{6}\u{6}K\u{6}PK\u{3}\u{4}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}\0\0\0\0\0\0\0\0\u{1}\u{1}\0PK\u{1}\u{2},\0\0\0\0\0\0\0\0\0\0\0P\u{7}\u{4}/.\0KP\0\0;\0\0\0\u{1e}\0\0\0\0\0\0\0\0\0\0\0\0\0", options)?;
+                        let finished = writer.finish_into_readable()?;
+                        assert_eq!(1, finished.file_names().count());
+                        writer = ZipWriter::new_append(finished.into_inner())?;
+                        let options = FullFileOptions {
+                            compression_method: Stored,
+                            compression_level: Some(5),
+                            last_modified_time: DateTime::from_date_and_time(2107, 4, 1, 0, 0, 0)?,
+                            permissions: None,
+                            large_file: false,
+                            encrypt_with: Some(ZipCrypto(
+                                ZipCryptoKeys::of(0x0, 0x62e4b50, 0x100),
+                                PhantomData,
+                            )),
+                            ..Default::default()
+                        };
+                        writer.add_symlink_from_path(
+                            "\0K\u{6}\0PK\u{6}\u{7}PK\u{6}\u{6}\0\0\0\0\0\0\0\0PK\u{2}\u{6}",
+                            "\u{8}\0\0\0\0/\0",
+                            options,
+                        )?;
+                        let finished = writer.finish_into_readable()?;
+                        assert_eq!(2, finished.file_names().count());
+                        writer = ZipWriter::new_append(finished.into_inner())?;
+                        assert_eq!(2, writer.files.len());
+                        writer
+                    };
+                    let finished = sub_writer.finish_into_readable()?;
+                    assert_eq!(2, finished.file_names().count());
+                    writer.merge_archive(finished)?;
+                    writer = ZipWriter::new_append(writer.finish_into_readable()?.into_inner())?;
+                    writer
+                };
+                writer.merge_archive(sub_writer.finish_into_readable()?)?;
+                writer
+            };
+            writer.merge_archive(sub_writer.finish_into_readable()?)?;
+            let _ = writer.finish_into_readable()?;
+            Ok(())
+        }
+
+        #[test]
+        fn abort_after_merging_archive_with_zipcrypto_entry() -> ZipResult<()> {
+            use crate::extra_fields::CustomExtraField;
+            use crate::read::read_zipfile_from_stream;
+            use std::io::{Seek, SeekFrom, copy};
+
+            let mut sub_writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let symlink_options = FileOptions::<ExtendedFileOptions> {
+                compression_method: Stored,
+                compression_level: Some(1),
+                last_modified_time: DateTime::from_date_and_time(1986, 6, 1, 0, 0, 10)?,
+                large_file: true,
+                alignment: 33,
+                name: Some(&[0, 9, 0, 75, 76, 5, 1, 0, 0, 0, 71, 0, 0, 84]),
+                ..Default::default()
+            };
+            sub_writer.add_symlink_from_path(
+                "M\u{5}\u{6}\u{12}PK\u{1}\u{2}",
+                "\u{1d}\0KJ\u{6}lllllllllllllllllllllllllllllllllllllllllllllllllllll\u{6}",
+                symlink_options,
+            )?;
+            sub_writer.deep_copy_file_from_path(
+                "M\u{5}\u{6}\u{12}PK\u{1}\u{2}",
+                "\u{1}\0\u{1}PK\u{5}\u{6}$\0\0P\u{1}\u{1}PK\u{5}\u{6}\0\0\0\0",
+            )?;
+            let encrypted_options = FileOptions::<ExtendedFileOptions> {
+                compression_method: Stored,
+                last_modified_time: DateTime::from_date_and_time(2055, 6, 26, 14, 1, 0)?,
+                large_file: true,
+                encrypt_with: Some(ZipCrypto(
+                    ZipCryptoKeys::of(0x6054b50, 0, 0x587a37fd),
+                    PhantomData,
+                )),
+                extended_options: ExtendedFileOptions {
+                    extra_fields: vec![
+                        CustomExtraField::new(true, 40582, [].into()),
+                        CustomExtraField::new(false, 61465, [].into()),
+                        CustomExtraField::new(true, 36850, [229, 229, 76, 214].into()),
+                        CustomExtraField::new(true, 28112, [7].into()),
+                        CustomExtraField::new(false, 45315, [132, 0, 255, 255, 27, 255].into()),
+                        CustomExtraField::new(false, 65282, [40].into()),
+                        CustomExtraField::new(false, 10, [].into()),
+                        CustomExtraField::new(false, 3, [].into()),
+                        CustomExtraField::new(false, 37, [].into()),
+                    ]
+                    .into(),
+                    file_comment: None,
+                    validate_extra_fields: false,
+                },
+                alignment: 90,
+                name: Some(&[]),
+                ..Default::default()
+            };
+            sub_writer.start_file_from_path("", encrypted_options)?;
+            let sub_writer = ZipWriter::new_append(sub_writer.finish()?)?;
+
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer.merge_archive(sub_writer.finish_into_readable()?)?;
+            writer.abort_file()?;
+            let writer = ZipWriter::new_append(writer.finish()?)?;
+            let mut stream = writer.finish()?;
+            stream.seek(SeekFrom::Start(0))?;
+
+            let mut files_read = 0;
+            loop {
+                let file = match read_zipfile_from_stream(&mut stream) {
+                    Ok(Some(file)) => file,
+                    Ok(None) | Err(_) => break,
+                };
+                let mut file = file;
+                copy(&mut file, &mut std::io::sink())?;
+                files_read += 1;
+            }
+            assert_eq!(files_read, 2);
+            Ok(())
+        }
+
+        fn decrypted(bytes: Vec<u8>, password: &[u8]) -> ZipResult<Vec<u8>> {
+            use std::io::Read;
+            let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+            let mut file = archive.by_index_decrypt(0, password)?;
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents)?;
+            Ok(contents)
+        }
+
+        #[test]
+        fn raw_copy_file_keeps_a_zipcrypto_entry_decryptable() -> ZipResult<()> {
+            let password = getrandom::u64().expect("password generation").to_le_bytes();
+            // The writer gives ZipCrypto a data descriptor and checks the password
+            // against the DOS time's high byte, the shape Info-ZIP's `zip -e` writes.
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let options = SimpleFileOptions::default()
+                .compression_method(Stored)
+                .last_modified_time(DateTime::from_date_and_time(2024, 5, 6, 13, 26, 52)?)
+                .with_deprecated_encryption(&password);
+            writer.start_file("secret.txt", options)?;
+            writer.write_all(b"secret contents")?;
+            let source = ZipArchive::new(Cursor::new(writer.finish()?.into_inner()))?;
+            for rename in [false, true] {
+                let bytes = copied(source.clone(), |writer, file| {
+                    if rename {
+                        writer.raw_copy_file_rename(file, "moved.txt")
+                    } else {
+                        writer.raw_copy_file(file)
+                    }
+                })?;
+                let mut archive = ZipArchive::new(Cursor::new(bytes.clone()))?;
+                let flags = archive.by_index_raw(0)?.flags();
+                assert!(flags.is_encrypted(), "rename: {rename}");
+                assert!(flags.is_using_data_descriptor(), "rename: {rename}");
+                assert_eq!(
+                    decrypted(bytes, &password)?,
+                    b"secret contents",
+                    "rename: {rename}"
+                );
+            }
+            Ok(())
+        }
     }
 }

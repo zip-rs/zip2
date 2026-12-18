@@ -93,6 +93,7 @@ This library can work in a Wasm environment but you may need to disable certain 
 # change to latest version
 zip = { version = "latest", default-features = false, features = [
     # "aes-crypto",
+    # "getrandom", # needed on wasm32-unknown-unknown for ZipCrypto/AES encryption or streaming extract staging
     # "xz",
     "bzip2",
     "deflate64",
@@ -102,6 +103,8 @@ zip = { version = "latest", default-features = false, features = [
     "zstd",
 ] }
 ```
+
+On `wasm32-unknown-unknown` and `wasm32v1-none`, `getrandom` (and its `wasm_js` / `wasm-bindgen` backend) is optional and only enabled when `getrandom` or `aes-crypto` is active, so non-browser runtimes (such as Wasmtime components) can read and write unencrypted archives without `wasm-bindgen` imports. WASI (`wasm32-wasip1`/`wasip2`) and Emscripten targets use their native RNG unconditionally.
 
 ## MSRV
 

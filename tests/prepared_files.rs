@@ -113,6 +113,11 @@ fn test_prepared_file_stream_mode() {
 }
 
 #[test]
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 fn test_prepared_file_rejects_encryption() {
     use zip::CompressionMethod::Stored;
     use zip::unstable::write::FileOptionsExt;

@@ -6,6 +6,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{Cursor, Read, Write};
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 use zip::unstable::write::FileOptionsExt;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -174,6 +179,11 @@ fn reused_compressor_output_matches_fresh_encoder() {
 /// Writes `plan` (options, is-encrypted) as Deflated entries through one `ZipWriter`, so that the
 /// reused encoder's inner writer is swapped between plain and encrypting writers, then checks
 /// every entry round-trips.
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 fn round_trip_mixed_encryption(plan: &[(SimpleFileOptions, bool)]) {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (i, (options, _)) in plan.iter().enumerate() {
@@ -204,6 +214,11 @@ fn deflated() -> SimpleFileOptions {
         .compression_level(Some(DEFAULT_LEVEL))
 }
 
+#[cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
 #[test]
 fn reused_compressor_with_zipcrypto_entries_round_trips() {
     let plain = deflated();
