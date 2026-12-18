@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.10.0](https://github.com/zip-rs/zip2/compare/v9.9.0...v9.10.0) - 2026-12-17
+
+### <!-- 0 -->🚀 Features
+
+- *(read)* add get_by_raw_name and get_raw_by_raw_name, deprecate by_name_raw ([#1400](https://github.com/zip-rs/zip2/pull/1400))
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- check a Unicode Comment extra field against the CRC of the raw comment rather than the UTF-8 conversion of the raw comment ([#1384](https://github.com/zip-rs/zip2/pull/1384))
+- *(extra_fields)* accept a full length extended timestamp block in a local header with fewer flag bits ([#1404](https://github.com/zip-rs/zip2/pull/1404))
+- *(fuzz)* reserve forced ZIP64 extra field in path limit ([#1396](https://github.com/zip-rs/zip2/pull/1396))
+
+### <!-- 2 -->🚜 Refactor
+
+- use `NonZero<u16>` for `datepart` field of `DateTime` ([#1399](https://github.com/zip-rs/zip2/pull/1399))
+
 ## [9.9.0](https://github.com/zip-rs/zip2/compare/v9.8.2...v9.9.0) - 2026-11-27
 
 ### <!-- 0 -->🚀 Features
