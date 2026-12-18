@@ -8,12 +8,6 @@ use zip::read::{Config, ZipArchive, ZipFile, ZipFileEntry, ZipReadOptions};
 use zip::result::{ZipError, ZipResult};
 use zip::unstable::read::ZipIterable;
 use zip::unstable::stream::{ZipStreamReader, ZipStreamVisitor};
-#[cfg(not(all(
-    target_arch = "wasm32",
-    any(target_os = "unknown", target_os = "none"),
-    not(feature = "getrandom")
-)))]
-use zip::write::SimpleFileOptions;
 use zip::write::{FullFileOptions, ZipWriter};
 
 /// Offset past the 32-bit boundary so entries require a ZIP64 relative header offset without
@@ -511,6 +505,8 @@ fn f3_raw_copy_file_rename_and_to_path_drop_stale_unicode_path() {
 #[cfg(feature = "aes-crypto")]
 #[test]
 fn f4_aes_entry_past_4_gib_updates_extra_field_at_u64_offset() {
+    use zip::write::SimpleFileOptions;
+
     let shifted = Shifted {
         pos: BASE,
         ..Shifted::default()
@@ -698,6 +694,7 @@ fn f5_add_extra_field_zip64_does_not_emit_duplicate_zip64_blocks() {
 fn f6_data_descriptor_past_4_gib_for_small_entry_reads_32_bit_descriptor() {
     use zip::unstable::format::data_descriptor::ZipDataDescriptor;
     use zip::unstable::write::FileOptionsExt;
+    use zip::write::SimpleFileOptions;
 
     let shifted = Shifted {
         pos: BASE,
