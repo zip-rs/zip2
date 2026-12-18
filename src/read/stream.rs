@@ -10,8 +10,8 @@ use crate::format::magic::Magic;
 use crate::read::extract::{MAX_SYMLINK_TARGET_LEN, make_symlink_as_file};
 use crate::read::extract::{make_symlink, make_symlink_as_file_utf8};
 use crate::read::{
-    HeaderConsistencyMetadata, SymlinkExtractAction, ZipFile, ZipFileData, ZipFileEntry, ZipResult,
-    central_header_to_zip_file_inner,
+    HeaderConsistencyMetadata, HeaderConsistencyMode, SymlinkExtractAction, ZipFile, ZipFileData,
+    ZipFileEntry, ZipResult, central_header_to_zip_file_inner,
 };
 use crate::result::{ZipError, invalid};
 
@@ -949,6 +949,14 @@ fn read_zipfile_from_stream_with_options_internal<'a, R: Read>(
     reader: &'a mut R,
     mut options: ZipReadOptions<'a>,
 ) -> ZipResult<ReadFromStreamResult<'a, R>> {
+    if matches!(
+        options.enforce_header_consistency,
+        Some(HeaderConsistencyMode::Full)
+    ) {
+        return Err(ZipError::UnsupportedArchive(
+            "Full header consistency enforcement requires reading the central directory; use ZipStreamReader::enforce_header_consistency instead",
+        ));
+    }
     // We can't use the typical [`ZipLocalEntryBlock::parse`] method, as we follow separate code paths depending on the
     // "magic" value (since the magic value will be from the central directory header if we've
     // finished iterating over all the actual files).
@@ -989,6 +997,13 @@ fn read_zipfile_from_stream_with_options_internal<'a, R: Read>(
     let extra_fields = ExtraFields::parse(&extra_fields_raw, &block, true)?;
     let mut data = ZipFileData::from_local_block(block, extra_fields)?;
     data.apply_extra_fields(&mut file_name_raw)?;
+    if matches!(
+        options.enforce_header_consistency,
+        Some(HeaderConsistencyMode::LocalOnly | HeaderConsistencyMode::BestAvailable)
+    ) {
+        data.consistency_metadata(&file_name_raw, true)
+            .validate_self_consistency()?;
+    }
     if data.is_using_data_descriptor() {
         if let Some(comp_size) = options.force_compressed_size {
             data.compressed_size = comp_size;

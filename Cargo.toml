@@ -1,6 +1,6 @@
 [package]
 name = "zip"
-version = "9.9.0"
+version = "9.10.0"
 authors = [
     "Mathijs van de Nes <git@mathijs.vd-nes.nl>",
     "Marli Frost <marli@frost.red>",
@@ -50,7 +50,7 @@ typed-path = { version = "0.13", default-features = false }
 rayon = { version = "1.11", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = ">=0.60.0, <0.62.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+windows-sys = { version = ">=0.60.0, <0.102.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -93,7 +93,7 @@ tempfile = "3.15"
 count_instructions = "0.2.1"
 
 [dev-dependencies]
-walkdir = "2.5"
+walkdir = "3.0"
 time = { version = "^0.3.47", features = ["formatting", "macros"] }
 clap = { version = "^4.4.18", features = ["derive"] }
 rayon = "1.11"

@@ -93,6 +93,8 @@ pub struct ZipFileData {
     /// The file name as stored in the header, before applying a Unicode Path extra field.
     pub(crate) overridden_header_name: Option<Box<[u8]>>,
     pub(crate) header_language_encoding: bool,
+    /// Whether this metadata was synthesized solely from a local file header without a central directory.
+    pub(crate) is_local_only: bool,
 }
 
 impl ZipFileData {
@@ -344,12 +346,10 @@ impl ZipFileData {
         }
     }
 
-    /// Validates that the local file header matches this central directory entry.
-    pub(crate) fn validate_header_consistency<R: Read + Seek + ?Sized>(
+    fn parse_local_header_metadata<R: Read + Seek + ?Sized>(
         &self,
         reader: &mut R,
-        expected_name: &[u8],
-    ) -> ZipResult<()> {
+    ) -> ZipResult<(Self, Vec<u8>)> {
         let current_pos = reader.stream_position()?;
         reader.seek(SeekFrom::Start(self.header_start))?;
 
@@ -390,6 +390,28 @@ impl ZipFileData {
         let local_extra_fields = ExtraFields::parse(&local_extra, &block, true)?;
         let mut local_data = Self::from_local_block(block, local_extra_fields)?;
         local_data.apply_extra_fields(&mut local_name)?;
+
+        Ok((local_data, local_name))
+    }
+
+    /// Validates self-consistency of the local file header without checking central directory fields.
+    pub(crate) fn validate_local_header_consistency<R: Read + Seek + ?Sized>(
+        &self,
+        reader: &mut R,
+    ) -> ZipResult<()> {
+        let (local_data, local_name) = self.parse_local_header_metadata(reader)?;
+        local_data
+            .consistency_metadata(&local_name, true)
+            .validate_self_consistency()
+    }
+
+    /// Validates that the local file header matches this central directory entry.
+    pub(crate) fn validate_header_consistency<R: Read + Seek + ?Sized>(
+        &self,
+        reader: &mut R,
+        expected_name: &[u8],
+    ) -> ZipResult<()> {
+        let (local_data, local_name) = self.parse_local_header_metadata(reader)?;
 
         let local_meta = local_data.consistency_metadata(&local_name, true);
         let central_meta = self.consistency_metadata(expected_name, false);
@@ -566,6 +588,7 @@ impl ZipFileData {
             },
             overridden_header_name: None,
             header_language_encoding: flags.matching(ZipFlags::LanguageEncoding),
+            is_local_only: false,
         };
         local_block.version_made_by = local_block.version_needed() as u8;
         local_block
@@ -613,6 +636,7 @@ impl ZipFileData {
             extra_fields,
             overridden_header_name: None,
             header_language_encoding: ZipFlags::matching(flags, ZipFlags::LanguageEncoding),
+            is_local_only: true,
         };
         Ok(data)
     }
