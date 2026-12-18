@@ -1110,7 +1110,7 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// The entry stops appearing in the archive: it is dropped from the central
     /// directory written by [`ZipWriter::finish`], so readers no longer see it.
     /// Its local header and file data are **left in place** as unreferenced
-    /// bytes, which is what makes this cheap â€” nothing after the removed entry
+    /// bytes, which is what makes this cheap — nothing after the removed entry
     /// is moved or rewritten, so the cost does not scale with the size of the
     /// archive.
     ///
@@ -1119,8 +1119,8 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// copying the surviving entries into a fresh archive with
     /// [`ZipWriter::merge_archive`]) rather than on every removal.
     ///
-    /// Any entry that shares data with the removed one â€” see
-    /// [`ZipWriter::shallow_copy_file`] â€” keeps working, because the bytes it
+    /// Any entry that shares data with the removed one — see
+    /// [`ZipWriter::shallow_copy_file`] — keeps working, because the bytes it
     /// points at are untouched.
     ///
     /// If a file is currently being written, it is finished first, exactly as
@@ -3945,7 +3945,7 @@ mod tests {
         writer.write_all(b"encoding GB18030").unwrap();
 
         // SHIFT_JIS
-        // "æ—¥æ–‡" = [147, 250, 149, 182]
+        // "日文" = [147, 250, 149, 182]
         options.name = Some(&[147, 250, 149, 182]);
         writer.start_file_with_options(options).unwrap();
         writer.write_all(b"encoding SHIFT_JIS").unwrap();
@@ -4218,7 +4218,7 @@ mod tests {
             .start_file("foo/bar/test", SimpleFileOptions::default())
             .unwrap();
         writer
-            .write_all("The quick brown ğŸ¦Š jumps over the lazy ğŸ•".as_bytes())
+            .write_all("The quick brown 🦊 jumps over the lazy 🐕".as_bytes())
             .unwrap();
         writer
             .start_file("foo/bar/test", SimpleFileOptions::default())
@@ -5182,7 +5182,7 @@ mod tests {
             encrypt_with: None,
             ..Default::default()
         };
-        const LONG_PATH: &str = "\0@PK\u{6}\u{6}\u{7}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0@/\0\0\00ÎPK\u{5}\u{6}O\0\u{10}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0@PK\u{6}\u{7}\u{6}\0/@\0\0\0\0\0\0\0\0 \0\0";
+        const LONG_PATH: &str = "\0@PK\u{6}\u{6}\u{7}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0@/\0\0\00ΝPK\u{5}\u{6}O\0\u{10}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0@PK\u{6}\u{7}\u{6}\0/@\0\0\0\0\0\0\0\0 \0\0";
         writer.start_file_from_path(LONG_PATH, options)?;
         writer = ZipWriter::new_append(writer.finish()?)?;
         writer.deep_copy_file_from_path(LONG_PATH, "oo\0\0\0")?;
@@ -5309,7 +5309,7 @@ mod tests {
             alignment: 0,
             ..Default::default()
         };
-        writer.add_directory_from_path("\0\0\0\0\0\0\07é»»", options)?;
+        writer.add_directory_from_path("\0\0\0\0\0\0\07黻", options)?;
         let sub_writer = {
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             writer.set_flush_on_finish_file(false);
@@ -5324,7 +5324,7 @@ mod tests {
                 alignment: 4,
                 ..Default::default()
             };
-            writer.add_directory_from_path("\0\0\0é»»", options)?;
+            writer.add_directory_from_path("\0\0\0黻", options)?;
             writer = ZipWriter::new_append(writer.finish_into_readable()?.into_inner())?;
             writer.abort_file()?;
             let options = FileOptions {
