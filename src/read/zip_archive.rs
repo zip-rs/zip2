@@ -1,6 +1,7 @@
 //! Code related to `ZipArchive`
 
 use crate::compression::CompressionMethod;
+use crate::cp437::to_char;
 use crate::format::MagicPositionCache;
 use crate::format::blocks::{Zip32CentralDirectoryEnd, ZipCentralEntryBlock, ZipLocalEntryBlock};
 use crate::format::find_central_directory_end;
@@ -761,10 +762,16 @@ impl<R: Read + Seek> ZipArchive<R> {
     #[inline]
     pub fn index_for_name(&self, name: &str) -> Option<usize> {
         self.shared.files.get_index_of(name.as_bytes()).or_else(|| {
-            self.shared
-                .files
-                .iter()
-                .position(|(raw, data)| data.name(raw).is_ok_and(|decoded| decoded == name))
+            if name.is_ascii() {
+                return None;
+            }
+            // CP437 maps each byte to one character. ZipFileData::name prefers valid UTF-8.
+            let char_count = name.chars().count();
+            self.shared.files.keys().position(|raw| {
+                raw.len() == char_count
+                    && std::str::from_utf8(raw).is_err()
+                    && raw.iter().copied().map(to_char).eq(name.chars())
+            })
         })
     }
 

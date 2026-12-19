@@ -32,7 +32,7 @@ impl<'a> FromCp437 for &'a [u8] {
 }
 
 #[allow(clippy::too_many_lines)]
-fn to_char(input: u8) -> char {
+pub(crate) fn to_char(input: u8) -> char {
     match input {
         0x00..=0x7f => input as char,
         0x80 => '\u{00c7}',
