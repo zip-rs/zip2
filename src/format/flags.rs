@@ -10,10 +10,8 @@ pub enum ZipFlags {
     /// If set, indicates that the file is encrypted.
     Encrypted                   = 0b0000_0000_0000_0001,
     /// Compression setting
-    #[allow(unused)]
     CompressionSetting          = 0b0000_0000_0000_0010,
     /// Compression setting 2
-    #[allow(unused)]
     CompressionSetting2         = 0b0000_0000_0000_0100,
     /// If this bit is set, the fields crc-32, compressed size and uncompressed size are set to zero in the  local header.
     /// The correct values are put in the data descriptor immediately following the compressed data.
@@ -52,6 +50,11 @@ pub enum ZipFlags {
 }
 
 impl ZipFlags {
+    /// The bits whose meaning depends on the compression method: the window size and tree count
+    /// for Implode, the end-of-stream marker for LZMA, and the level for Deflate.
+    pub(crate) const COMPRESSION_SETTINGS: u16 =
+        Self::CompressionSetting.as_u16() | Self::CompressionSetting2.as_u16();
+
     #[inline]
     pub(crate) fn matching(flags: u16, matching_flag: Self) -> bool {
         flags & u16::from(matching_flag) != 0

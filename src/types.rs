@@ -43,6 +43,8 @@ pub(crate) struct ZipRawValues {
     /// picks the password's check byte (the DOS time's high byte, not the CRC's),
     /// which sits encrypted in the copied bytes. `None` derives both from the options.
     pub(crate) encrypted_with_descriptor: Option<bool>,
+    /// The copied entry's own compression setting flags, which describe the copied bytes.
+    pub(crate) compression_setting: u16,
     /// The copied entry's comment as stored, for a copy that keeps it: see
     /// `ZipFileData::file_comment_raw`. `None` writes the comment from the options.
     pub(crate) file_comment_raw: Option<Box<[u8]>>,
@@ -315,8 +317,7 @@ impl ZipFileData {
         }
         // Only the flag bits that change how the data is decoded.
         let decoder_flags = if self.compression_method == CompressionMethod::IMPLODE {
-            self.flags.as_u16()
-                & (ZipFlags::CompressionSetting.as_u16() | ZipFlags::CompressionSetting2.as_u16())
+            self.flags.as_u16() & ZipFlags::COMPRESSION_SETTINGS
         } else {
             0
         };

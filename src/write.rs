@@ -758,6 +758,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             uncompressed_size: 0,
             language_encoding: None,
             encrypted_with_descriptor: None,
+            compression_setting: 0,
             file_comment_raw: None,
         });
         if options.extended_options.validate_extra_fields()
@@ -831,6 +832,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             file.flags.set(ZipFlags::Encrypted, true);
             file.flags.set(ZipFlags::UsingDataDescriptor, descriptor);
         }
+        file.flags |= raw_values.compression_setting;
         file.version_made_by = file.version_made_by.max(file.version_needed() as u8);
         let index = self.insert_file_data(file_name_raw, file)?;
         self.writing_to_file = true;
@@ -1364,6 +1366,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             encrypted_with_descriptor: file
                 .encrypted()
                 .then(|| file.flags().is_using_data_descriptor()),
+            compression_setting: file.flags().as_u16() & ZipFlags::COMPRESSION_SETTINGS,
             file_comment_raw: language_encoding.and_then(|_| file.data.file_comment_raw.clone()),
         };
 
@@ -1626,6 +1629,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             uncompressed_size,
             language_encoding: None,
             encrypted_with_descriptor: None,
+            compression_setting: 0,
             file_comment_raw: None,
         };
 
