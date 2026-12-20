@@ -64,3 +64,15 @@ fn append_keeps_compression_flags() {
         assert_kept(bytes, "added.txt", 0);
     }
 }
+
+#[test]
+fn merge_keeps_compression_flags() {
+    for (source, flags) in [(IMPLODE, 0b110), (LZMA, 0b010)] {
+        let mut source = ZipArchive::new(Cursor::new(source)).unwrap();
+        let name = source.by_index_raw(0).unwrap().name().unwrap().into_owned();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.merge_archive(source).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_kept(bytes, &name, flags);
+    }
+}
