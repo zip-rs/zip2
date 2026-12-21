@@ -1366,7 +1366,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             encrypted_with_descriptor: file
                 .encrypted()
                 .then(|| file.flags().is_using_data_descriptor()),
-            compression_setting: file.flags().as_u16() & ZipFlags::COMPRESSION_SETTINGS,
+            compression_setting: file.flags().as_u16() & ZipFlags::ALL_COMPRESSION_SETTINGS_BITS,
             file_comment_raw: language_encoding.and_then(|_| file.data.file_comment_raw.clone()),
         };
 

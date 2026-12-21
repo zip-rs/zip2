@@ -317,7 +317,7 @@ impl ZipFileData {
         }
         // Only the flag bits that change how the data is decoded.
         let decoder_flags = if self.compression_method == CompressionMethod::IMPLODE {
-            self.flags.as_u16() & ZipFlags::COMPRESSION_SETTINGS
+            self.flags.as_u16() & ZipFlags::ALL_COMPRESSION_SETTINGS_BITS
         } else {
             0
         };

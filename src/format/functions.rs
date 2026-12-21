@@ -141,7 +141,7 @@ pub(crate) fn get_flags(flags: ZipFileFlags) -> u16 {
     let encrypted_bit: u16 = if flags.is_encrypted() { 1u16 << 0 } else { 0 };
 
     // Some methods need these to decode the data, so an entry kept as stored keeps them.
-    let compression_setting_bits = flags.as_u16() & ZipFlags::COMPRESSION_SETTINGS;
+    let compression_setting_bits = flags.as_u16() & ZipFlags::ALL_COMPRESSION_SETTINGS_BITS;
 
     utf8_bit | using_data_descriptor_bit | encrypted_bit | compression_setting_bits
 }
