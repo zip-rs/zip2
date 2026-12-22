@@ -49,3 +49,23 @@ fn test_ntfs_extra_field_timestamp_parsing() {
         nt_time::FileTime::NT_TIME_EPOCH
     );
 }
+
+#[test]
+fn raw_copy_touch_does_not_preserve_old_ntfs_times() {
+    use zip::{DateTime, ZipWriter};
+
+    let mut source = ZipArchive::new(io::Cursor::new(include_bytes!("../tests/data/ntfs.zip")))
+        .expect("couldn't open test zip file");
+    let modified = DateTime::from_date_and_time(2024, 1, 2, 3, 4, 6).unwrap();
+    let mut copy = ZipWriter::new(io::Cursor::new(Vec::new()));
+    copy.raw_copy_file_touch(source.by_name("test.txt").unwrap(), modified, None)
+        .unwrap();
+    let mut copied = ZipArchive::new(copy.finish().unwrap()).unwrap();
+    let file = copied.by_name("test.txt").unwrap();
+    assert_eq!(file.last_modified(), Some(modified));
+    assert!(
+        !file
+            .extra_data_fields()
+            .any(|field| matches!(field, zip::ExtraField::Ntfs(_)))
+    );
+}

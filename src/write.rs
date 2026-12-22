@@ -1308,6 +1308,10 @@ impl<W: Write + Seek> ZipWriter<W> {
                 }
                 continue;
             }
+            // NTFS times also override the DOS date-time.
+            if matches!(one_extra, ExtraField::Ntfs(_)) && !preserve_timestamp {
+                continue;
+            }
             let mut buff = Cursor::new(Vec::new());
             one_extra.write(&mut buff, false)?;
             let buff = buff.into_inner();
