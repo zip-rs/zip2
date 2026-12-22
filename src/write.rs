@@ -511,6 +511,9 @@ impl<A: Read + Write + Seek> ZipWriter<A> {
                     .ok_or_else(|| io::Error::other("destination offset overflows u64"))?;
                 remaining -= n as u64;
             }
+            if new_data.is_using_data_descriptor() {
+                new_data.write_data_descriptor(plain_writer, self.auto_large_file)?;
+            }
             if self.flush_on_finish_file {
                 plain_writer.flush()?;
             }
