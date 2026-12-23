@@ -7,7 +7,7 @@ use crate::format::blocks::{
     Zip64CDELocatorBlock, ZipCentralEntryBlock, ZipLocalEntryBlock,
 };
 use crate::format::magic::Magic;
-use crate::read::extract::{MAX_SYMLINK_TARGET_LEN, make_symlink_as_file};
+use crate::read::extract::{DefaultModeDirs, MAX_SYMLINK_TARGET_LEN, make_symlink_as_file};
 use crate::read::extract::{make_symlink, make_symlink_as_file_utf8};
 use crate::read::{
     HeaderConsistencyMetadata, HeaderConsistencyMode, SymlinkExtractAction, ZipFile, ZipFileData,
@@ -509,14 +509,18 @@ impl<R: Read> ZipStreamReader<R> {
         struct Extractor {
             outpath: PathBuf,
             resolved_paths: IndexMap<Box<[u8]>, PathBuf>,
+            default_mode_dirs: DefaultModeDirs,
             file_permissions: std::collections::BTreeMap<PathBuf, (PathBuf, u32)>,
             buf: Vec<u8>,
         }
         impl ZipStreamVisitor for Extractor {
             fn visit_file<R: Read>(&mut self, file: &mut ZipFile<'_, R>) -> ZipResult<()> {
                 let extract_options = crate::read::extract::ExtractOptions::default();
-                let outpath =
-                    file.safe_prepare_path(&self.outpath, None::<&(_, fn(&Path) -> bool)>)?;
+                let outpath = file.safe_prepare_path(
+                    &self.outpath,
+                    None::<&(_, fn(&Path) -> bool)>,
+                    &mut self.default_mode_dirs,
+                )?;
                 self.resolved_paths
                     .insert(file.name_raw().into(), outpath.clone());
 
@@ -570,7 +574,7 @@ impl<R: Read> ZipStreamReader<R> {
                     return Ok(());
                 }
                 if file.is_dir() {
-                    crate::read::extract::make_writable_dir_all(&outpath, Some(&self.outpath))?;
+                    self.default_mode_dirs.create(&self.outpath, &outpath)?;
                 } else {
                     // Keep initial creation owner-only (`0o600`) when Unix permissions exist
                     // so unauthenticated bytes are not exposed to other users prior to the
@@ -604,6 +608,7 @@ impl<R: Read> ZipStreamReader<R> {
                 if let Some(outpath) = self.resolved_paths.get(metadata.name_raw()) {
                     let key = crate::read::extract::normalized_path_key(outpath);
                     if let Some(mode) = metadata.unix_mode() {
+                        self.default_mode_dirs.remove(outpath)?;
                         self.file_permissions.insert(key, (outpath.clone(), mode));
                     } else {
                         self.file_permissions.remove(&key);
@@ -632,23 +637,31 @@ impl<R: Read> ZipStreamReader<R> {
                 *staging = renamed;
             }
 
+            // So far it holds directories in `staging`, which will be deleted.
+            extractor.default_mode_dirs = DefaultModeDirs::default();
             for staged in extractor.resolved_paths.values_mut() {
                 let relative = staged
                     .strip_prefix(&written_to)
                     .map_err(|_| invalid!("Entry was not extracted to the staging directory"))?;
                 let from = staging.join(relative);
-                let outpath =
-                    crate::path::resolve_enclosed(dest, dest, relative.iter(), false, false)?;
+                let outpath = crate::path::resolve_enclosed(
+                    dest,
+                    dest,
+                    relative.iter(),
+                    Some(&mut extractor.default_mode_dirs),
+                    false,
+                )?;
                 if outpath.starts_with(&*staging) {
                     return Err(invalid!("Entry would be written to the staging directory"));
                 }
                 if fs::symlink_metadata(&from)?.is_dir() {
-                    crate::read::extract::make_writable_dir_all(&outpath, Some(dest))?;
+                    extractor.default_mode_dirs.create(dest, &outpath)?;
                 } else {
                     crate::read::extract::move_staged_file_beneath(dest, staging, &from, &outpath)?;
                 }
                 let old_key = crate::read::extract::normalized_path_key(staged);
                 if let Some((_, mode)) = extractor.file_permissions.remove(&old_key) {
+                    extractor.default_mode_dirs.remove(&outpath)?;
                     let new_key = crate::read::extract::normalized_path_key(&outpath);
                     extractor
                         .file_permissions
@@ -676,6 +689,7 @@ impl<R: Read> ZipStreamReader<R> {
         let mut extractor = Extractor {
             outpath: staging.clone().unwrap_or_else(|| directory.clone()),
             resolved_paths: IndexMap::new(),
+            default_mode_dirs: DefaultModeDirs::default(),
             file_permissions: Default::default(),
             buf: vec![0u8; crate::read::extract::EXTRACT_BUFFER_SIZE],
         };
@@ -693,7 +707,7 @@ impl<R: Read> ZipStreamReader<R> {
                         &directory,
                         &directory,
                         relative.iter(),
-                        false,
+                        None,
                         false,
                     )?;
                     if !staged_paths.insert(staged)
@@ -716,17 +730,11 @@ impl<R: Read> ZipStreamReader<R> {
         // As `ZipArchive::extract`: children before parents, so a read-only directory does not
         // block setting its contents. Never through a symlink: `set_permissions` follows them.
         // Off Unix, only the read-only flag applies.
-        for (_key, (path, mode)) in extractor.file_permissions.into_iter().rev() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                crate::read::extract::set_permissions_no_follow_symlink(
-                    &path,
-                    std::fs::Permissions::from_mode(mode),
-                    Some(&directory),
-                )?;
-            }
-            #[cfg(not(unix))]
+        let modes = extractor.file_permissions.into_values();
+        #[cfg(unix)]
+        crate::read::extract::set_final_modes(&directory, modes, extractor.default_mode_dirs)?;
+        #[cfg(not(unix))]
+        for (path, mode) in modes.rev() {
             if mode & 0o222 == 0 {
                 crate::read::extract::set_readonly_beneath(&directory, &path)?;
             }
