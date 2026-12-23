@@ -16,6 +16,8 @@ use std::io;
 use std::io::Read;
 use std::path::{Component, Path};
 
+pub use crate::path::enclosed_name;
+
 /// Provides high level API for reading from a stream.
 pub mod stream {
     pub use crate::read::stream::{ZipStreamReader, ZipStreamVisitor};
