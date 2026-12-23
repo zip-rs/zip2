@@ -60,21 +60,29 @@ nix = { version = ">=0.30.0, <0.33.0", default-features = false, features = ["fs
 
 # native:
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-getrandom = { version = "0.4", default-features = false }
 time = { version = "^0.3.47", default-features = false, optional = true, features = ["std"] }
+
+# Targets with a native OS/runtime RNG (including WASI and Emscripten):
+[target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies]
+getrandom = { version = "0.4", default-features = false }
 
 # wasm32
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] }
 time = { version = "^0.3.47", default-features = false, optional = true, features = [
     "std",
     "wasm-bindgen"
 ] }
 
+# Bare/browser wasm32 targets where getrandom requires wasm_js (wasm-bindgen):
+[target.'cfg(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))'.dependencies]
+getrandom = { version = "0.4", default-features = false, features = ["wasm_js"], optional = true }
+
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["html_reports"] }
 wasm-bindgen-test = "^0.3.56"
-getrandom = { version = "0.4", default-features = false, features = ["wasm_js"]}
+
+[target.'cfg(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))'.dev-dependencies]
+getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
@@ -93,7 +101,11 @@ rayon = "1.11"
 [features]
 rayon = ["dep:rayon"]
 _arbitrary = ["dep:arbitrary"]
-aes-crypto = ["dep:aes", "getrandom/std", "dep:hmac", "dep:pbkdf2", "dep:sha1"]
+aes-crypto = ["dep:aes", "getrandom", "getrandom/std", "dep:hmac", "dep:pbkdf2", "dep:sha1"]
+# Enables `getrandom` (with `wasm_js`) on `wasm32-unknown-unknown` / `wasm32v1-none`,
+# required there for ZipCrypto/AES encryption and streaming extraction staging.
+# Native, WASI, and Emscripten targets always have `getrandom` enabled.
+getrandom = ["dep:getrandom"]
 chrono = ["dep:chrono"]
 _deflate-any = []
 deflate = ["deflate-zopfli", "deflate-flate2-zlib-rs"]
@@ -179,7 +191,6 @@ deflate-flate2-zlib-ng-compat = ["deflate-flate2", "flate2/zlib-ng-compat"]
 
 # Deprecated: Formerly-optional dependencies retained as dummy features for backwards compatibility.
 constant_time_eq = []
-getrandom = []
 zeroize = []
 
 [[bench]]

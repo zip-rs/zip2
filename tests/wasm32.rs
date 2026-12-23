@@ -80,3 +80,33 @@ mod end_to_end;
 fn test_end_to_end() {
     end_to_end::end_to_end();
 }
+
+/// Verifies that `ZipCrypto` encryption works on `wasm32` when `getrandom` is enabled
+/// (either directly or transitively via `aes-crypto` / default features).
+#[cfg(feature = "getrandom")]
+#[wasm_bindgen_test]
+fn test_zipcrypto_roundtrip_with_getrandom() {
+    use std::io::{Cursor, Read, Write};
+    use zip::unstable::write::FileOptionsExt;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let password = getrandom::u64()
+        .expect("random password generation")
+        .to_le_bytes();
+    let payload = b"zipcrypto wasm32 roundtrip payload";
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .with_deprecated_encryption(&password)
+        .expect("non-empty password");
+    writer.start_file("encrypted.txt", options).unwrap();
+    writer.write_all(payload).unwrap();
+
+    let mut archive = writer.finish_into_readable().unwrap();
+    let mut file = archive.by_index_decrypt(0, &password).unwrap();
+    let mut decrypted = Vec::new();
+    file.read_to_end(&mut decrypted).unwrap();
+    assert_eq!(decrypted, payload);
+}
