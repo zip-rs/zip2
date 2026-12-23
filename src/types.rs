@@ -454,11 +454,7 @@ impl ZipFileData {
     }
 
     pub(crate) fn enclosed_name(&self, file_name: &str) -> Option<PathBuf> {
-        if file_name.contains('\0') {
-            return None;
-        }
-        let enclosed = enclosed_name(file_name)?;
-        Some(enclosed)
+        enclosed_name(file_name)
     }
 
     /// Returns the extern compression - if AES is used, returns AES

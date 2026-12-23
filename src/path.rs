@@ -232,7 +232,44 @@ pub(crate) fn file_name_sanitized(no_null_filename: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn enclosed_name(file_name: &str) -> Option<PathBuf> {
+/// Check an entry name that you decoded yourself, and convert it to a relative path without `..`
+/// components.
+///
+/// This is the check behind [`ZipFile::enclosed_name`], for names in an encoding that
+/// [`ZipFile::name`] doesn't support. Decode [`ZipFile::name_raw`] first and pass the result, since
+/// decoding can change separators and `..`.
+///
+/// On every platform, `\` is a separator, and a root, drive or `//server/share` prefix is removed:
+/// `/etc/shadow` becomes `etc/shadow`, and `//server/share/foo` becomes `foo`.
+///
+/// Returns `None` if the name contains a NULL byte, resolves to a path outside the current
+/// directory (`foo/../bar` is fine, `foo/../../bar` is not) or has a drive prefix inside a
+/// directory (`foo/C:/bar`). On Windows, also returns `None` if Windows rejects a component or
+/// treats it specially, such as `NUL` or `foo:bar`.
+///
+/// # Warnings
+///
+/// - Use only the returned path, never the name: `/etc/shadow` isn't rejected, and joining it to a
+///   directory leads out of that directory. The same goes for the target of a symlink.
+/// - A symlink inside the destination directory, even one from the same archive, can lead out of
+///   it. [`ZipArchive::extract`] checks this, but this function doesn't.
+/// - The path is empty for names such as `/`, `//foo` and `foo/..`: that's the destination itself.
+/// - Different names can mean the same file: `foo` and `./foo`, or `foo` and `Foo` where the file
+///   system ignores case.
+/// - [`ZipFile::is_dir`] and [`ZipFile::is_file`] look at the last raw byte, which can be wrong
+///   here. The decoded name of a directory ends with `/` or `\`.
+///
+/// [`ZipArchive::extract`]: crate::read::ZipArchive::extract
+/// [`ZipFile::enclosed_name`]: crate::read::ZipFile::enclosed_name
+/// [`ZipFile::is_dir`]: crate::read::ZipFile::is_dir
+/// [`ZipFile::is_file`]: crate::read::ZipFile::is_file
+/// [`ZipFile::name`]: crate::read::ZipFile::name
+/// [`ZipFile::name_raw`]: crate::read::ZipFile::name_raw
+#[must_use]
+pub fn enclosed_name(file_name: &str) -> Option<PathBuf> {
+    if file_name.contains('\0') {
+        return None;
+    }
     let mut depth = 0usize;
     let mut out_path = PathBuf::new();
     for component in components(file_name) {

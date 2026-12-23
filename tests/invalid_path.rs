@@ -233,6 +233,27 @@ pub mod tests {
     }
 
     #[test]
+    fn test_enclosed_name_of_a_decoded_name() {
+        use std::path::PathBuf;
+        use zip::unstable::enclosed_name;
+
+        for (name, expected) in [
+            // In Shift JIS, the second byte of both characters is `\`.
+            ("表/ソ.txt", "表/ソ.txt"),
+            ("foo/../表.txt", "表.txt"),
+            (r"foo\表.txt", "foo/表.txt"),
+            ("/表.txt", "表.txt"),
+            ("foo/..", ""),
+        ] {
+            assert_eq!(enclosed_name(name), Some(PathBuf::from(expected)), "{name}");
+        }
+
+        for name in ["../表.txt", r"foo\..\..\表.txt", "表\0.txt"] {
+            assert_eq!(enclosed_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
     fn test_path_to_string_normalizes_parent_components() {
         use zip::unstable::path_to_string;
 
