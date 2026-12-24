@@ -60,6 +60,29 @@ fn test_encrypt_and_decrypt_file() -> zip::result::ZipResult<()> {
     assert_eq!(decrypted_file, b"test");
     Ok(())
 }
+
+#[test]
+fn test_encrypt_and_decrypt_file_without_unix_mode() -> zip::result::ZipResult<()> {
+    use std::io::{Read, Write};
+    use zip::unstable::write::FileOptionsExt;
+
+    // The fixed default time makes the password check byte differ from the one the CRC-32 gives.
+    let options = zip::write::SimpleFileOptions::DEFAULT
+        .compression_method(zip::CompressionMethod::Stored)
+        .external_attributes(0)
+        .with_deprecated_encryption(b"password")?;
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("name", options)?;
+    writer.write_all(b"test")?;
+    let mut archive = zip::ZipArchive::new(writer.finish()?)?;
+    let mut decrypted_file = Vec::new();
+    archive
+        .by_index_decrypt(0, b"password")?
+        .read_to_end(&mut decrypted_file)?;
+    assert_eq!(decrypted_file, b"test");
+    Ok(())
+}
+
 #[test]
 fn test_encrypted_file_operations() {
     use std::io::Read;
