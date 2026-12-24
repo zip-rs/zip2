@@ -752,6 +752,14 @@ impl<W: Write + Seek> ZipWriter<W> {
                 validate_extra_fields(extra_fields)?;
             }
         }
+        // Whether this is a file whose sizes and CRC-32 are only known once its data is written, or
+        // `None` for a raw copy. Only `add_directory` sets `S_IFDIR` in the permissions here. Don't
+        // use the external attributes: they may come from an entry of another type or have no mode.
+        let is_new_file = raw_values.is_none().then(|| {
+            options
+                .permissions
+                .is_none_or(|mode| mode & ffi::S_IFDIR != ffi::S_IFDIR)
+        });
         let raw_values = raw_values.unwrap_or(ZipRawValues {
             crc32: 0,
             compressed_size: 0,
@@ -821,7 +829,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 .set(ZipFlags::LanguageEncoding, language_encoding);
         }
         if (!self.seek_possible || matches!(options.encrypt_with, Some(EncryptWith::ZipCrypto(..))))
-            && file.is_non_dir_based_on_unix_mode()
+            && is_new_file.unwrap_or_else(|| file.is_non_dir_based_on_unix_mode())
         {
             file.flags |= ZipFlags::UsingDataDescriptor.as_u16();
         }

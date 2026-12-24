@@ -167,3 +167,49 @@ fn raw_copy_to_a_stream_writes_a_data_descriptor() {
         })
     );
 }
+
+#[test]
+fn start_file_on_a_stream_does_not_depend_on_the_unix_mode() {
+    use std::io::{Cursor, Read, Write};
+    use zip::CompressionMethod;
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    // `ZipFile::options` returns the attributes of the entry it is called on: 0 for a file written
+    // by e.g. JSZip, and these for a directory written by Info-ZIP.
+    for external_attributes in [0, 0x41ed_0010] {
+        let options = options.external_attributes(external_attributes);
+        let mut writer = ZipWriter::new_stream(Vec::new());
+        writer.add_directory("dir", options).unwrap();
+        writer.start_file("dir/file.txt", options).unwrap();
+        writer.write_all(b"hello").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let directory = archive.by_name("dir/").unwrap();
+        assert!(!directory.flags().is_using_data_descriptor());
+        drop(directory);
+        let mut file = archive.by_name("dir/file.txt").unwrap();
+        assert!(file.flags().is_using_data_descriptor());
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "hello");
+    }
+}
+
+#[test]
+fn directory_with_the_options_of_a_file_has_no_data_descriptor() {
+    use std::io::Write;
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .external_attributes(0o100_644 << 16);
+    let mut writer = ZipWriter::new_stream(Vec::new());
+    writer.add_directory("dir", options).unwrap();
+    writer.start_file("dir/file.txt", options).unwrap();
+    writer.write_all(b"hello").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    // Bit 3 of the flags in the first local header, which is the directory's.
+    assert_eq!(bytes[6] & 0x08, 0);
+}
