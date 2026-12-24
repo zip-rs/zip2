@@ -42,8 +42,7 @@ pub enum ZipError {
 
     /// A size limit was requested, but
     /// [`ZipArchive::decompressed_size`](crate::ZipArchive::decompressed_size) is `None`.
-    /// That happens when an entry uses a data descriptor, or when the sum of the
-    /// declared sizes overflows.
+    /// Stays for compatibility: that size is now always known, so nothing returns this any more.
     DecompressedSizeUnknown,
 }
 
