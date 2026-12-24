@@ -1,4 +1,4 @@
-//! Benchmarks for listing ZIP entries with and without an in-memory index.
+//! Benchmarks for listing ZIP entries and looking up names.
 //!
 //! Usage:
 //!
@@ -8,7 +8,7 @@
 
 #[cfg(not(any(miri, target_arch = "wasm32")))]
 mod benches {
-    use criterion::{Criterion, criterion_group};
+    use criterion::{BenchmarkId, Criterion, criterion_group};
     use std::hint::black_box;
     use std::io::{Cursor, Write};
     use zip::CompressionMethod;
@@ -20,6 +20,7 @@ mod benches {
 
     const ENTRY_COUNT: usize = 5_000;
     const ENTRY_SIZE: usize = 64;
+    const LOOKUP_ENTRY_COUNTS: [usize; 6] = [1, 10, 100, 1_000, 5_000, 50_000];
 
     fn build_archive() -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -67,7 +68,39 @@ mod benches {
         });
     }
 
-    criterion_group!(benches, list_zip_archive, list_zip_iterable);
+    fn lookup_name(c: &mut Criterion) {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let archive = |prefix: &[u8], count: usize| {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            for index in 0..count {
+                let name = [prefix, format!("{index:05}.txt").as_bytes()].concat();
+                writer.start_file_with_options(options.name(&name)).unwrap();
+            }
+            ZipArchive::new(writer.finish().unwrap()).unwrap()
+        };
+        let mut group = c.benchmark_group("lookup_name");
+        for count in LOOKUP_ENTRY_COUNTS {
+            let cp437 = archive(b"caf\x82-", count);
+            let last = format!("café-{:05}.txt", count - 1);
+            group.bench_function(BenchmarkId::new("cp437_last", count), |b| {
+                b.iter(|| cp437.index_for_name(black_box(&last)));
+            });
+            group.bench_function(BenchmarkId::new("cp437_missing", count), |b| {
+                b.iter(|| cp437.index_for_name(black_box("café-99999.txt")));
+            });
+            let ascii = archive(b"dir/entry-", count);
+            group.bench_function(BenchmarkId::new("ascii_missing", count), |b| {
+                b.iter(|| ascii.index_for_name(black_box("dir/entry-99999.txt")));
+            });
+            // As many characters as each ASCII name has bytes, so no name is skipped by length.
+            group.bench_function(BenchmarkId::new("ascii_missing_non_ascii", count), |b| {
+                b.iter(|| ascii.index_for_name(black_box("dir/éntry-99999.txt")));
+            });
+        }
+        group.finish();
+    }
+
+    criterion_group!(benches, list_zip_archive, list_zip_iterable, lookup_name);
 }
 
 #[cfg(not(any(miri, target_arch = "wasm32")))]

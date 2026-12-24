@@ -1,6 +1,7 @@
 //! Code related to `ZipArchive`
 
 use crate::compression::CompressionMethod;
+use crate::cp437::to_char;
 use crate::format::MagicPositionCache;
 use crate::format::blocks::{Zip32CentralDirectoryEnd, ZipCentralEntryBlock, ZipLocalEntryBlock};
 use crate::format::find_central_directory_end;
@@ -11,8 +12,8 @@ use crate::read::magic_finder::{Forward, MagicFinder};
 use crate::read::readers::{ZipFileReader, ZipFileSeekReader};
 use crate::read::zipfile::{ZipFileEntry, ZipFileEntryWithDataDescriptor};
 use crate::read::{
-    ArchiveOffset, CentralDirectoryInfo, ZipFile, ZipFileSeek, ZipReadOptions,
-    central_header_to_zip_file_inner,
+    ArchiveOffset, CentralDirectoryInfo, HeaderConsistencyMode, ZipFile, ZipFileSeek,
+    ZipReadOptions, central_header_to_zip_file_inner,
 };
 use crate::result::{ZipError, ZipResult};
 use crate::types::{FilesByNameMap, ZipFileData};
@@ -711,9 +712,41 @@ impl<R: Read + Seek> ZipArchive<R> {
     }
 
     /// Search for a file entry by its raw name bytes, without decoding the name.
+    ///
+    /// The contents of the returned [`ZipFile`] are the entry's still-compressed (and, if
+    /// encrypted, still-encrypted) bytes, exactly as in [`Self::by_index_raw`]. Only the *name*
+    /// is raw; the data is not decompressed.
+    ///
     /// The running time of this operation doesn't scale with the number of files in the archive,
     /// only with the length of the name being looked up (since it is hashed).
+    #[deprecated(
+        note = "the name is ambiguous about which part is raw; use `get_by_raw_name` for the decompressed contents or `get_raw_by_raw_name` for the still-compressed contents"
+    )]
     pub fn by_name_raw(&mut self, name: &[u8]) -> ZipResult<ZipFile<'_, R>> {
+        self.get_raw_by_raw_name(name)
+    }
+
+    /// Search for a file entry by its raw name bytes, without decoding the name, and read it
+    /// like [`Self::by_name`] does: the contents are decompressed.
+    ///
+    /// Use [`Self::get_raw_by_raw_name`] to get the still-compressed contents instead.
+    /// The running time of this operation doesn't scale with the number of files in the archive,
+    /// only with the length of the name being looked up (since it is hashed).
+    pub fn get_by_raw_name(&mut self, name: &[u8]) -> ZipResult<ZipFile<'_, R>> {
+        let index = self
+            .index_for_name_raw(name)
+            .ok_or(ZipError::FileNotFound)?;
+        self.by_index(index)
+    }
+
+    /// Search for a file entry by its raw name bytes, without decoding the name, and read it
+    /// like [`Self::by_index_raw`] does: the contents are still compressed (and, if encrypted,
+    /// still encrypted).
+    ///
+    /// Use [`Self::get_by_raw_name`] to get the decompressed contents instead.
+    /// The running time of this operation doesn't scale with the number of files in the archive,
+    /// only with the length of the name being looked up (since it is hashed).
+    pub fn get_raw_by_raw_name(&mut self, name: &[u8]) -> ZipResult<ZipFile<'_, R>> {
         let index = self
             .index_for_name_raw(name)
             .ok_or(ZipError::FileNotFound)?;
@@ -729,10 +762,16 @@ impl<R: Read + Seek> ZipArchive<R> {
     #[inline]
     pub fn index_for_name(&self, name: &str) -> Option<usize> {
         self.shared.files.get_index_of(name.as_bytes()).or_else(|| {
-            self.shared
-                .files
-                .iter()
-                .position(|(raw, data)| data.name(raw).is_ok_and(|decoded| decoded == name))
+            if name.is_ascii() {
+                return None;
+            }
+            // CP437 maps each byte to one character. ZipFileData::name prefers valid UTF-8.
+            let char_count = name.chars().count();
+            self.shared.files.keys().position(|raw| {
+                raw.len() == char_count
+                    && std::str::from_utf8(raw).is_err()
+                    && raw.iter().copied().map(to_char).eq(name.chars())
+            })
         })
     }
 
@@ -929,13 +968,19 @@ impl<R: Read + Seek> ZipArchive<R> {
             .files
             .get_index(file_number)
             .ok_or(ZipError::FileNotFound)?;
-        if options.enforce_header_consistency {
-            if self.shared.has_duplicate_names() {
-                return Err(invalid!(
-                    "header inconsistency detected: duplicate file names in central directory"
-                ));
+        match options.enforce_header_consistency {
+            None => {}
+            Some(HeaderConsistencyMode::LocalOnly) => {
+                data.validate_local_header_consistency(&mut self.reader)?;
             }
-            data.validate_header_consistency(&mut self.reader, file_name_raw)?;
+            Some(HeaderConsistencyMode::BestAvailable | HeaderConsistencyMode::Full) => {
+                if self.shared.has_duplicate_names() {
+                    return Err(invalid!(
+                        "header inconsistency detected: duplicate file names in central directory"
+                    ));
+                }
+                data.validate_header_consistency(&mut self.reader, file_name_raw)?;
+            }
         }
         let limit_reader = data.find_content(&mut self.reader)?;
         let reader = data.make_reader(limit_reader, options)?;

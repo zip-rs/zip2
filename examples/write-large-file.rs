@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         use zip::write::SimpleFileOptions;
 
         let file = std::fs::File::create(trimmed_filename)?;
-        let mut zip = zip::ZipWriter::new(file);
+        let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
 
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             zip.write_all(&content)?;
             bytes_written += content.len() as u64;
         }
-        zip.finish()?;
+        zip.finish()?.flush()?;
     }
     Ok(())
 }

@@ -483,3 +483,132 @@ fn fake_eocd_in_comment_with_inflated_cd_size_falls_back_to_real_eocd() {
     assert_eq!(read_entry(entry, files), b"alpha");
     assert!(files.next().is_none());
 }
+
+#[test]
+fn options_enforce_header_consistency_rejects_dual_header_mismatch_via_with_reader() {
+    let valid_bytes = raw_zip(&[("cron_worker.sh", b"#!/bin/sh\necho pwned\n")]);
+    let mut spoofed_bytes = valid_bytes.clone();
+    spoof_first_central_name(&mut spoofed_bytes, b"benign_doc.pdf");
+
+    // `files_with_cloned_reader(ZipReadOptions::enforce_header_consistency(true))` must validate
+    // even when `ZipIterable::enforce_header_consistency` was not enabled.
+    let mut iterable =
+        ZipIterable::try_new(Cursor::new(spoofed_bytes.clone()), Config::default()).unwrap();
+    let mut files = iterable
+        .files_with_cloned_reader(ZipReadOptions::new().enforce_header_consistency(true))
+        .unwrap();
+    match files.next() {
+        Some(Err(ZipError::InvalidArchive(message))) => {
+            assert!(message.contains("filename mismatch"), "{message}");
+        }
+        other => panic!("expected filename mismatch error, got {other:?}"),
+    }
+    assert!(files.next().is_none());
+
+    // `files_with_reader` must validate against the supplied `body_reader`, even if
+    // `metadata_reader` saw a matching LFH.
+    let mut split_body_bytes = valid_bytes.clone();
+    split_body_bytes[30..44].copy_from_slice(b"benign_doc.pdf");
+    let mut split_iterable = ZipIterable::try_new(Cursor::new(valid_bytes), Config::default())
+        .unwrap()
+        .enforce_header_consistency(true);
+    let mut split_files = split_iterable
+        .files_with_reader(
+            Cursor::new(split_body_bytes),
+            ZipReadOptions::new().enforce_header_consistency(true),
+        )
+        .unwrap();
+    assert!(matches!(
+        split_files.next(),
+        Some(Err(ZipError::InvalidArchive(_)))
+    ));
+
+    // Manual `files()` + `entry.with_reader(..., options)` also enforces the flag.
+    let mut manual_iterable =
+        ZipIterable::try_new(Cursor::new(spoofed_bytes), Config::default()).unwrap();
+    let files = manual_iterable.files().unwrap();
+    let entry = files.next().unwrap().unwrap();
+    let err = entry
+        .with_reader(
+            files.reader_mut(),
+            ZipReadOptions::new().enforce_header_consistency(true),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ZipError::InvalidArchive(_)));
+
+    // `BestAvailable` behaves like `Full` on central-directory-backed iterable entries,
+    // while `LocalOnly` skips CDFH-vs-LFH name comparison.
+    let mut mode_iterable = ZipIterable::try_new(
+        Cursor::new(bytes_for_modes(b"cron_worker.sh", b"benign_doc.pdf")),
+        Config::default(),
+    )
+    .unwrap();
+    let mut best_files = mode_iterable
+        .files_with_cloned_reader(
+            ZipReadOptions::new()
+                .header_consistency_mode(Some(zip::HeaderConsistencyMode::BestAvailable)),
+        )
+        .unwrap();
+    assert!(matches!(
+        best_files.next(),
+        Some(Err(ZipError::InvalidArchive(_)))
+    ));
+    drop(best_files);
+
+    let mut local_files = mode_iterable
+        .files_with_cloned_reader(
+            ZipReadOptions::new()
+                .header_consistency_mode(Some(zip::HeaderConsistencyMode::LocalOnly)),
+        )
+        .unwrap();
+    assert!(matches!(local_files.next(), Some(Ok(_))));
+}
+
+fn bytes_for_modes(local_name: &[u8], central_name: &[u8]) -> Vec<u8> {
+    let mut bytes = raw_zip(&[(std::str::from_utf8(local_name).unwrap(), b"payload")]);
+    spoof_first_central_name(&mut bytes, central_name);
+    bytes
+}
+
+#[test]
+fn options_enforce_header_consistency_rejects_local_crc_mismatch_via_with_reader() {
+    let mut bytes = raw_zip(&[("a.txt", b"alpha")]);
+    bytes[14..18].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+    let mut iterable = ZipIterable::try_new(Cursor::new(bytes), Config::default()).unwrap();
+    let mut files = iterable
+        .files_with_cloned_reader(ZipReadOptions::new().enforce_header_consistency(true))
+        .unwrap();
+    match files.next() {
+        Some(Err(ZipError::InvalidArchive(message))) => {
+            assert!(message.contains("CRC32"), "{message}");
+        }
+        other => panic!("expected CRC32 mismatch error, got {other:?}"),
+    }
+}
+
+#[test]
+fn options_enforce_header_consistency_accepts_valid_and_prefixed_archives_via_with_reader() {
+    let mut prefixed = b"#!/bin/sh\nexit 0\n".to_vec();
+    prefixed.extend_from_slice(&raw_zip(&[("a.txt", b"first"), ("a.txt", b"second")]));
+
+    let mut iterable = ZipIterable::try_new(Cursor::new(prefixed), Config::default()).unwrap();
+    let mut files = iterable
+        .files_with_cloned_reader(ZipReadOptions::new().enforce_header_consistency(true))
+        .unwrap();
+
+    let mut read_all = Vec::new();
+    while let Some(res) = files.next() {
+        let mut file = res.unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        read_all.push((file.name().unwrap().into_owned(), buf));
+    }
+    assert_eq!(
+        read_all,
+        vec![
+            ("a.txt".to_owned(), b"first".to_vec()),
+            ("a.txt".to_owned(), b"second".to_vec()),
+        ]
+    );
+}

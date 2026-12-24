@@ -53,7 +53,7 @@ fn write_zip_file(filename: &str) -> zip::result::ZipResult<()> {
 
     let file = std::fs::File::create(safe_path)?;
 
-    let mut zip = zip::ZipWriter::new(file);
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
 
     zip.add_directory("test/", SimpleFileOptions::default())?;
 
@@ -84,7 +84,7 @@ fn write_zip_file(filename: &str) -> zip::result::ZipResult<()> {
         zip.write_all(b"short text\n")?;
     }
 
-    zip.finish()?;
+    zip.finish()?.flush()?;
     Ok(())
 }
 
