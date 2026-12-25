@@ -412,9 +412,155 @@ fn test_par_append_cp437_raw_name_override() {
         b"data2".as_slice(),
     );
 
-    let result = writer.par_append_data(vec![entry1, entry2]);
+    let err = writer.par_append_data(vec![entry1, entry2]).unwrap_err();
     assert!(
-        result.is_err(),
-        "Collision on options.name CP437 raw bytes must be rejected"
+        err.to_string().contains("shared_raw.bin"),
+        "Collision error should report the colliding raw name, got: {err}"
     );
+}
+
+#[test]
+fn test_par_append_data_preserves_options_name() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let cp437_name = b"caf\x82.txt";
+    let ascii_raw_name = b"override_two.bin";
+
+    // Two entries sharing the same fallback `&str` name must use their distinct `options.name`.
+    let entries = vec![
+        (
+            "placeholder.txt",
+            options.name(cp437_name),
+            b"data1".as_slice(),
+        ),
+        (
+            "placeholder.txt",
+            options.name(ascii_raw_name),
+            b"data2".as_slice(),
+        ),
+    ];
+
+    writer.par_append_data(entries).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+
+    assert_eq!(archive.len(), 2);
+    assert!(archive.by_name("placeholder.txt").is_err());
+
+    {
+        let mut file = archive.get_by_raw_name(cp437_name).unwrap();
+        assert_eq!(file.name_raw(), cp437_name);
+        assert_eq!(file.name().unwrap(), "café.txt");
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"data1");
+    }
+    {
+        let mut file = archive.get_by_raw_name(ascii_raw_name).unwrap();
+        assert_eq!(file.name_raw(), ascii_raw_name);
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"data2");
+    }
+    archive.validate_header_consistency().unwrap();
+}
+
+#[test]
+fn test_par_append_data_atomic_respects_options_name() {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    // Distinct string names colliding via the same `options.name` must be rejected atomically.
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let colliding = vec![
+        (
+            "utf8_one.txt",
+            options.name(b"shared_raw.bin"),
+            b"data1".as_slice(),
+        ),
+        (
+            "utf8_two.txt",
+            options.name(b"shared_raw.bin"),
+            b"data2".as_slice(),
+        ),
+    ];
+    assert!(writer.par_append_data_atomic(colliding).is_err());
+    assert_eq!(writer.finish_into_readable().unwrap().len(), 0);
+
+    // Same fallback string name with distinct `options.name` overrides must succeed.
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let cp437_name = b"caf\x82.txt";
+    let second_raw = b"second_raw.bin";
+    let entries = vec![
+        (
+            "placeholder.txt",
+            options.name(cp437_name),
+            b"atomic1".as_slice(),
+        ),
+        (
+            "placeholder.txt",
+            options.name(second_raw),
+            b"atomic2".as_slice(),
+        ),
+    ];
+    writer.par_append_data_atomic(entries).unwrap();
+    let mut archive = writer.finish_into_readable().unwrap();
+    assert_eq!(archive.len(), 2);
+    assert!(archive.by_name("placeholder.txt").is_err());
+
+    let mut content = Vec::new();
+    archive
+        .get_by_raw_name(cp437_name)
+        .unwrap()
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, b"atomic1");
+}
+
+#[test]
+fn test_par_append_from_paths_respects_options_name() {
+    let dir = tempdir().unwrap();
+    let path1 = dir.path().join("one.bin");
+    let path2 = dir.path().join("two.bin");
+    std::fs::write(&path1, b"disk1").unwrap();
+    std::fs::write(&path2, b"disk2").unwrap();
+
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let cp437_name = b"caf\x82.txt";
+    let second_raw = b"second_disk.bin";
+
+    // Atomic path append must reject collisions on `options.name`.
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let colliding = vec![
+        ("a.txt", path1.clone(), options.name(b"same_raw.bin")),
+        ("b.txt", path2.clone(), options.name(b"same_raw.bin")),
+    ];
+    assert!(writer.par_append_from_paths_atomic(colliding).is_err());
+    assert_eq!(writer.finish_into_readable().unwrap().len(), 0);
+
+    // Streaming path append must write each entry under its `options.name`.
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let entries = vec![
+        ("placeholder.txt", path1, options.name(cp437_name)),
+        ("placeholder.txt", path2, options.name(second_raw)),
+    ];
+    writer.par_append_from_paths(entries).unwrap();
+    let mut archive = writer.finish_into_readable().unwrap();
+
+    assert_eq!(archive.len(), 2);
+    assert!(archive.by_name("placeholder.txt").is_err());
+    let mut content = Vec::new();
+    archive
+        .get_by_raw_name(cp437_name)
+        .unwrap()
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, b"disk1");
+
+    content.clear();
+    archive
+        .get_by_raw_name(second_raw)
+        .unwrap()
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, b"disk2");
 }
