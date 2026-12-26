@@ -11,6 +11,7 @@ use crate::format::blocks::{
 };
 use crate::format::ffi;
 use crate::format::flags::ZipFlags;
+use crate::format::functions::get_flags;
 use crate::format::magic::Magic;
 use crate::format::{ZIP64_BYTES_THR, ZIP64_BYTES_THR_U32, ZIP64_ENTRY_THR};
 use crate::read::{Config, ZipArchive, ZipFile};
@@ -3182,6 +3183,18 @@ impl ZipFileData {
         )
         .map(ExtraField::Zip64ExtendedInformation);
         self.replace_zip64_extra_field(zip64);
+        // A kept entry whose name came from a Unicode Path extra field (APPNOTE 4.6.9) is written
+        // back with the name and language encoding flag it was read with, so its central record
+        // still matches its local header, which is not rewritten.
+        let stored_name = self.stored_central_name(file_name_raw).map(<[u8]>::to_vec);
+        let (file_name_raw, flags) = match &stored_name {
+            Some(stored) => {
+                let mut flags = self.flags;
+                flags.set(ZipFlags::LanguageEncoding, self.header_language_encoding);
+                (stored.as_slice(), get_flags(flags))
+            }
+            None => (file_name_raw, self.flags(file_name_raw)),
+        };
         // The ZIP64 field stores the two sizes together, so when it carries them both size
         // fields of the header must hold the sentinel, not only the one that overflowed;
         // otherwise the field has one more value than the header marks.
@@ -3240,7 +3253,7 @@ impl ZipFileData {
         let block = ZipCentralEntryBlock {
             version_made_by: ((self.system as u16) << 8) | version_made_by,
             version_to_extract,
-            flags: self.flags(file_name_raw),
+            flags,
             compression_method,
             last_mod_time: last_modified_time.timepart(),
             last_mod_date: last_modified_time.datepart(),
