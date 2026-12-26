@@ -24,8 +24,8 @@ fn test_utf8() {
 #[test]
 fn new_append_keeps_a_code_page_entry_headers_consistent() {
     use std::io::{Cursor, Write};
-    use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
+    use zip::{ZipArchive, ZipWriter};
 
     let mut writer = ZipWriter::new_append(Cursor::new(
         include_bytes!("../tests/data/chinese.zip").to_vec(),
@@ -58,6 +58,11 @@ fn new_append_keeps_a_code_page_entry_headers_consistent() {
 
     assert_eq!(central_name, local_name);
     assert_eq!(central_flags & 0x800, local_flags & 0x800);
+
+    ZipArchive::new(Cursor::new(&appended))
+        .unwrap()
+        .validate_header_consistency()
+        .unwrap();
 }
 
 #[test]
