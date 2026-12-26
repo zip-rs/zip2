@@ -8,7 +8,7 @@ Only the latest stable release published on crates.io is supported (along with a
 
 ## Security boundary and intentional 9.x design choices
 
-Handling untrusted archives is a shared responsibility between `zip` and the calling application (appropriate API options, isolation, and OS/container resource limits). The following behaviors are intentional design or compatibility choices in 9.x:
+Handling untrusted archives is a shared responsibility between `zip` and the calling application (appropriate API options, isolation, and OS/container resource limits). The following design choices, compatibility defaults, and boundaries apply in 9.x:
 
 * **Header consistency defaults (9.x):** In 9.x, header consistency validation is disabled by default on `ZipReadOptions` (`header_consistency_mode` defaults to `None`), `zip::read::ExtractOptions` (`enforce_header_consistency` defaults to `false`), `zip::unstable::stream::ZipStreamReader`, and `zip::unstable::read::ZipIterable`. This preserves backwards compatibility with 9.0.0 because local file header (LFH) and central directory file header (CDFH) discrepancies also serve legitimate purposes—such as renaming or suppressing entries with append-only access or reusing payload bytes via `ZipWriter::shallow_copy_file`. Strict validation is planned to become the default in 10.0.0 as a breaking major-version change.
 * **Output size and ZIP bombs:** `zip::read::ExtractOptions::with_size_limit` sets no default ceiling, because legitimately large archives and high compression ratios have valid uses and applications relying on OS or container disk quotas expect larger extractions to succeed when those quotas are raised. When configured, `with_size_limit` checks `ZipArchive::decompressed_size()` before extraction (the sum of declared uncompressed sizes; entries using data descriptors return `ZipError::DecompressedSizeUnknown`), and during reading each entry is bounded to its declared uncompressed size by the reader so actual output cannot exceed it. It does **not** bound decoder working memory (RAM), CPU time, or entry counts. Callers remain responsible for OS/container limits on disk, RAM, CPU, and timeouts for legitimately large inputs. By contrast, disproportionate memory allocation (OOM), algorithmic-complexity/CPU DoS, or unexpected panics in release builds triggered by small crafted inputs are in scope.
@@ -21,16 +21,16 @@ Handling untrusted archives is a shared responsibility between `zip` and the cal
 
 The following are generally handled as normal public issues or closed without a security advisory or CVE:
 
-* The intentional 9.x defaults described above (`enforce_header_consistency` disabled by default; unbounded extraction output when `with_size_limit` is unset, or streaming entries directly without caller-imposed limits such as `Read::take`) and known weaknesses of `ZipCrypto`.
+* The intentional 9.x defaults and security boundaries described above (`enforce_header_consistency` disabled by default; unbounded extraction output when `with_size_limit` is unset, or streaming entries directly without caller-imposed limits such as `Read::take`; concurrent modification of the destination directory during extraction; non-standard third-party parser quirks) and known weaknesses of `ZipCrypto`.
 * Vulnerabilities in actively maintained upstream dependencies, which should be reported to the dependency's maintainers. Issues in unmaintained dependencies may still be reported here.
 * Speculative or theoretical reports lacking a minimal reproducible PoC, affected version, and concrete impact, as well as raw or unverified automated/AI scanner outputs. Reporters must personally compile and run their PoC against the affected version before submitting.
 * Non-security style, ergonomics, documentation mismatches, or general performance improvements.
-* Issues affecting only `master` or prerelease versions (use a public issue instead).
+* Issues that affect only `master` or prerelease versions (once confirmed not to affect any published stable release, maintainers handle them as public issues or PRs).
 
 ## Reporting and triage
 
-* **Bugs affecting only `master` or a prerelease:** Open a public issue at https://github.com/zip-rs/zip2/issues. Prerelease and tip-of-master builds are not expected to be hardened, and public discussion helps resolve issues faster.
-* **Vulnerabilities affecting a published stable release on crates.io:** Submit a private report at https://github.com/zip-rs/zip2/security/advisories/new.
+* **All suspected security vulnerabilities:** Submit a private report at https://github.com/zip-rs/zip2/security/advisories/new. Please do **not** open a public issue for a suspected security bug unless you have confirmed it does not affect any published stable release on crates.io.
+* **Bugs confirmed to affect only `master` or a prerelease:** If we (or you) verify that no published stable release is affected, the issue is handled publicly at https://github.com/zip-rs/zip2/issues without a security advisory or CVE, since prerelease and tip-of-master builds are not expected to be hardened and public collaboration speeds up fixes.
 
 To help triage move quickly, please include:
 
@@ -58,7 +58,7 @@ Maintainers make the final determination on:
 
 ## Disclosure and coordination
 
-* We aim to keep verified vulnerabilities affecting a published stable release private (unless already publicly known) until a fixed non-prerelease version is published on crates.io. We ask reporters to withhold public exploit details until then.
+* We aim to keep verified vulnerabilities affecting a published stable release private (unless already publicly known) until a fixed non-prerelease version is published on crates.io. We ask reporters to withhold public disclosure and exploit details until then.
 * Because fixes land in a public git repository and on crates.io, there is no fixed post-release embargo period. Advisories are typically published alongside or shortly after the fixed release.
 * If a downstream user facing concrete risk requests short-term coordination before full details are published, maintainers will accommodate it on a best-effort basis where practical.
 
