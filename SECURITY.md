@@ -1,66 +1,80 @@
 # Security Policy
 
+This project is maintained by volunteers. Security reports are taken seriously, but there is no guaranteed response or remediation SLA, no commercial support, and no bug bounty or financial reward program.
+
 ## Supported versions
 
-Only the latest released version (and, when a prerelease is newer than the latest stable release, that prerelease to a 
-limited extent) are supported. Backports of security fixes or backward-compatibility shims for older major versions may
-be developed, but this is strictly best-effort; all users should update to the latest version as soon as possible.
+Only the latest stable release published on crates.io is supported (along with a newer prerelease, when one exists, on a limited basis). Backports of security fixes or compatibility shims to older major or minor versions are not guaranteed and are strictly best-effort. Users should upgrade to the latest release promptly.
 
-## Some "vulnerabilities" are necessary for backward-compatibility
+## Security boundary and intentional 9.x design choices
 
-* In 9.x versions, `enforce_header_consistency` defaults to false in `ZipStreamReader`, `ZipReadOptions` and
-  `ExtractOptions`. This is necessary for backward compatibility with version 9.0.0, because the inconsistencies they
-  detect between local file headers and central directories also serve legitimate purposes. For example, they make it
-  possible to rename or suppress files in an archive given append-only access to it, and they can be used to save space
-  when an archive contains multiple copies of a file (as occurs when `ZipWriter::shallow_copy_file` is called). In 10.0.0,
-  `enforce_header_consistency` will become true by default, but this will require a major-version increment because it's a
-  breaking change.
-* `ExtractOptions` will never have a size limit by default, which leaves users vulnerable to "ZIP bombs", because
-  surprisingly large file sizes and compression ratios have legitimate uses, and users who rely on a disk quota at the
-  operating-system or container level will expect larger extractions to succeed when they increase that quota.
+Handling untrusted archives is a shared responsibility between `zip` and the calling application (appropriate API options, isolation, and OS/container resource limits). The following behaviors are intentional design or compatibility choices in 9.x:
 
-## Reporting a vulnerability
+* **Header consistency defaults (9.x):** In 9.x, header consistency validation is disabled by default on `ZipReadOptions` (`header_consistency_mode` defaults to `None`), `zip::read::ExtractOptions` (`enforce_header_consistency` defaults to `false`), `zip::unstable::stream::ZipStreamReader`, and `zip::unstable::read::ZipIterable`. This preserves backwards compatibility with 9.0.0 because local file header (LFH) and central directory file header (CDFH) discrepancies also serve legitimate purposes—such as renaming or suppressing entries with append-only access or reusing payload bytes via `ZipWriter::shallow_copy_file`. Strict validation is planned to become the default in 10.0.0 as a breaking major-version change.
+* **Output size and ZIP bombs:** `zip::read::ExtractOptions::with_size_limit` sets no default ceiling, because legitimately large archives and high compression ratios have valid uses and applications relying on OS or container disk quotas expect larger extractions to succeed when those quotas are raised. When configured, `with_size_limit` checks `ZipArchive::decompressed_size()` before extraction (the sum of declared uncompressed sizes; entries using data descriptors return `ZipError::DecompressedSizeUnknown`), and during reading each entry is bounded to its declared uncompressed size by the reader so actual output cannot exceed it. It does **not** bound decoder working memory (RAM), CPU time, or entry counts. Callers remain responsible for OS/container limits on disk, RAM, CPU, and timeouts for legitimately large inputs. By contrast, disproportionate memory allocation (OOM), algorithmic-complexity/CPU DoS, or panics triggered by small crafted inputs are in scope.
+* **Two-parser / parser-differential pipelines:** Discrepancies between this crate and another ZIP reader are evaluated when they violate a documented or intended strict validation guarantee of this crate. Quirks specific to non-standard third-party ZIP parsers are out of scope.
+* **Legacy formats and cryptography:** `ZipCrypto` and legacy compression codecs exist only for format compatibility. `ZipCrypto` is cryptographically weak and provides no authentication. Per the crate's API documentation on `ZipArchive::by_index_decrypt` and `ZipArchive::by_name_decrypt`, the cryptographic implementation has not undergone an independent correctness review and should not be assumed to resist dedicated attacks.
+* **Unstable APIs and non-default features:** APIs under `zip::unstable` (including `ZipStreamReader` and `ZipIterable`) and Cargo features disabled by default are in scope, but they carry lower triage priority and are scored with their extra opt-in preconditions in mind.
 
-To report a vulnerability in a prerelease version or at the tip of the master branch, if no release versions are affected,
-please open an issue at https://github.com/zip-rs/zip2/issues. Prerelease versions and tip-of-master builds aren't expected
-to be secure, so full disclosure of vulnerabilities that are caught at that stage doesn't cost us trust, and it makes it
-easier to develop a fix collaboratively.
+## Out of scope
 
-To report a vulnerability in a release that's published on crates.io, please go to 
-https://github.com/zip-rs/zip2/security/advisories/new. We'll attempt to:
+The following are generally handled as normal public issues or closed without a security advisory or CVE:
 
-* Close the report within 7 days without publishing it if:
-  * It's invalid.
-  * It's a duplicate of another report we've already accepted as a triaged draft (we want each draft to correspond to a
-    separate issue).
-  * It's an issue in a dependency (in which case it should be reported to the dependency's maintainers; we don't want to
-    duplicate the report they'll publish), unless that dependency is unmaintained.
-* Accept the report as a draft within 7 days if none of those are the case.
-* Provide progress reports at least every 7 days to the original reporter.
-* Aim to provide a fix within 30 days of the initial report. If a complete fix is not feasible in that timeframe (for
-  example, due to complexity or external dependencies), we will communicate this to the reporter, share any available 
-  mitigations or workarounds, and adjust the expected timeline accordingly.
+* The intentional 9.x defaults described above (`enforce_header_consistency` disabled by default; unbounded extraction output when `with_size_limit` is unset) and known weaknesses of `ZipCrypto`.
+* Vulnerabilities in actively maintained upstream dependencies, which should be reported to the dependency's maintainers. Unmaintained dependencies remain in scope.
+* Speculative or theoretical reports lacking a minimal reproducible PoC, affected version, and concrete impact, as well as raw or unverified automated/AI scanner outputs. Reporters must personally compile and run their PoC against the affected version before submitting.
+* Non-security style, ergonomics, documentation mismatches, or general performance improvements.
+* Issues affecting only `master` or prerelease versions (use a public issue instead).
 
-## Disclosure
+## Reporting and triage
 
-A vulnerability that affects a published version will only be publicly disclosed once a version without the vulnerability has 
-been published, which is not a prerelease unless all affected published versions were also prereleases. Once that's done, 
-the delay before full public disclosure will be determined as follows:
+* **Bugs affecting only `master` or a prerelease:** Open a public issue at https://github.com/zip-rs/zip2/issues. Prerelease and tip-of-master builds are not expected to be hardened, and public discussion helps resolve issues faster.
+* **Vulnerabilities affecting a published stable release on crates.io:** Submit a private report at https://github.com/zip-rs/zip2/security/advisories/new.
 
-* If the proof-of-concept is very simple, or an exploit is already in the wild (whether or not it specifically targets `zip`),
-  all details will be made public right away.
-* If the vulnerability is specific to `zip` and cannot easily be reverse-engineered from the code history, then the
-  advisory will be withheld for another 14 days, although broad information such as "an algorithmic-complexity attack
-  that will be published on 20XX-YY-ZZ was fixed in version x.y.z, and it affects certain users who only read ZIP files
-  from untrusted sources into memory if they use an uncommon configuration of feature flags" may be shared.
-* If a potential victim at credible risk requests more time to deploy a fix, then the withholding of details can
-  be extended up to 30 days. This may be extended to 90 days for high-value government and nonprofit targets, when
-  truly extraordinary circumstances are delaying the deployment.
+To help triage move quickly, please include:
+
+* The affected release version (or commit hash) and required Cargo feature flags.
+* A minimal, self-contained, harmless PoC (ideally a single Rust unit or integration test) that you have compiled and run against the affected version.
+* A concise summary of the impact and realistic preconditions.
+
+There is no fixed 7-day or 30-day response or fix timeline. Reports are prioritized based on real-world risk, report quality, and maintainer availability.
+
+## Maintainer discretion
+
+Maintainers make the final determination on:
+
+* Whether a report is tracked as a private security advisory or as a regular public bug.
+* Severity and CVSS vector/score. Reporter-suggested scores are treated as non-binding input and adjusted to reflect the realistic threat model and preconditions.
+* Whether a CVE is requested. Not every accepted draft advisory warrants a CVE.
+* Remediation approach and release timing.
+
+## Duplicates, overlap, and credits
+
+* Each advisory tracks a single root cause.
+* Normally, the first valid report for a root cause becomes the primary advisory. If a different report's fix is merged or published first for operational reasons, the earlier verifiable reporter is credited (for example, as a co-reporter) on the published primary advisory.
+* Reports that combine distinct findings are split where they overlap so each unique root cause is tracked separately.
+* Credit roles (`reporter`, `remediation_developer`, `remediation_reviewer`) reflect actual contributions.
+
+## Disclosure and coordination
+
+* Verified vulnerabilities affecting a published stable release are kept private until a fixed non-prerelease version is published on crates.io. We ask reporters to withhold public exploit details until then.
+* Because fixes land in a public git repository and on crates.io, there is no fixed post-release embargo period. Advisories are typically published alongside or shortly after the fixed release.
+* If a downstream user facing concrete risk requests short-term coordination before full details are published, maintainers will accommodate it on a best-effort basis where practical.
+
+## Safe usage summary
+
+When processing untrusted archives in 9.x:
+
+* Enable strict header consistency via `ZipReadOptions::enforce_header_consistency(true)` (or `ZipReadOptions::header_consistency_mode(Some(HeaderConsistencyMode::Full))`), `zip::read::ExtractOptions::enforce_header_consistency(true)`, or `ZipArchive::validate_header_consistency()`.
+* When using `zip::unstable::stream::ZipStreamReader` or `zip::unstable::read::ZipIterable`, enable `enforce_header_consistency(true)` and note that `ZipStreamReader::visit` yields entries before the central directory at the end of the stream can be checked.
+* Configure `zip::read::ExtractOptions::with_size_limit(...)` to bound total extraction output, and apply OS or container limits for memory, CPU, disk usage, and timeouts.
+* When archive-level encryption is required, prefer AES-256 over `ZipCrypto`. Note that ZIP AES leaves filenames and entry metadata unencrypted, verifies HMAC authentication only at EOF, and this crate's cryptography has not been independently audited. For high confidentiality requirements, encrypt the archive externally (for example, with `age` or GPG).
+* When reading AES-encrypted entries into memory, prefer `ZipFile::read_to_end_authenticated` (with `rollback_on_error = true`) so authentication failures roll back the output buffer; note that it reserves the entry's declared uncompressed size up front, so validate or cap `ZipFile::size()` first on untrusted inputs.
 
 ## No yanked versions
 
-Previous versions of this policy called for yanking affected versions from crates.io. However, this proved to be too
-disruptive in the case of https://github.com/zip-rs/zip2/security/advisories/GHSA-vv5m-jxxh-4627 and
-https://github.com/zip-rs/zip2/security/advisories/GHSA-4v9h-p7m9-rh26 because those vulnerabilities affected a wide range
-of versions, and is not recommended by https://doc.rust-lang.org/cargo/commands/cargo-yank.html. Thus, versions will no 
-longer be yanked based on security vulnerabilities.
+Previous versions of this policy called for yanking affected versions from crates.io. However, this proved to be too disruptive in the case of [GHSA-vv5m-jxxh-4627](https://github.com/zip-rs/zip2/security/advisories/GHSA-vv5m-jxxh-4627) and [GHSA-4v9h-p7m9-rh26](https://github.com/zip-rs/zip2/security/advisories/GHSA-4v9h-p7m9-rh26) because those vulnerabilities affected a wide range of versions, and is not recommended by the [Cargo yank documentation](https://doc.rust-lang.org/cargo/commands/cargo-yank.html). Thus, versions will no longer be yanked based on security vulnerabilities.
+
+## Disclaimer
+
+As stated in the project license, this software is provided "as is", without warranty of any kind, express or implied.
