@@ -279,3 +279,182 @@ fn test_strip_sticky_bit() {
     let mode = meta.permissions().mode();
     assert!(mode & 0o1000 == 0); // bits got stripped
 }
+
+/// Directories that extraction creates although the archive has no mode for them.
+/// We cannot use fs with miri CI, and these tests read Unix file permissions
+#[cfg(all(unix, not(miri)))]
+mod dirs_without_a_mode {
+    use std::fs;
+    use std::io::{Cursor, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tempfile::TempDir;
+    use zip::result::ZipResult;
+    use zip::unstable::stream::ZipStreamReader;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    type Extract = fn(Vec<u8>, &Path) -> ZipResult<()>;
+
+    const EXTRACTORS: &[(&str, Extract)] = &[
+        ("extract", |zip, dest| {
+            ZipArchive::new(Cursor::new(zip))?.extract(dest)
+        }),
+        #[cfg(feature = "rayon")]
+        ("par_extract", |zip, dest| {
+            ZipArchive::new(Cursor::new(zip))?.par_extract(dest)
+        }),
+        ("stream", |zip, dest| {
+            ZipStreamReader::new(Cursor::new(zip)).extract(dest)
+        }),
+        ("strict stream", |zip, dest| {
+            ZipStreamReader::new(Cursor::new(zip))
+                .enforce_header_consistency(true)
+                .extract(dest)
+        }),
+    ];
+
+    /// An archive with these files, whose contents are their names, and then these directories. A
+    /// directory entry has no mode if its external attributes are 0.
+    fn archive(files: &[&str], dirs: &[(&str, Option<u32>)]) -> Vec<u8> {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        for (name, mode) in dirs {
+            let options = match mode {
+                Some(mode) => options.unix_permissions(*mode),
+                None => options.external_attributes(0),
+            };
+            zip.add_directory(*name, options).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The mode that the umask and the file system give any new directory in `parent`.
+    fn default_mode(parent: &Path) -> u32 {
+        let dir = parent.join("ordinary");
+        fs::create_dir(&dir).unwrap();
+        mode(&dir)
+    }
+
+    #[test]
+    fn get_the_default_mode() {
+        let zip = archive(
+            &["site/css/a.css", "site/b.html"],
+            &[("site/", None), ("empty/", None)],
+        );
+        let mut wrong = Vec::new();
+        for (extractor, extract) in EXTRACTORS {
+            let temp = TempDir::new().unwrap();
+            let expected = default_mode(temp.path());
+            let dest = temp.path().join("dest");
+            extract(zip.clone(), &dest).unwrap();
+
+            for (dir, contents) in [("", 2), ("site", 2), ("site/css", 1), ("empty", 0)] {
+                let dir = dest.join(dir);
+                if mode(&dir) != expected {
+                    let got = mode(&dir);
+                    wrong.push(format!(
+                        "{extractor}: {dir:?} is {got:#o}, not {expected:#o}"
+                    ));
+                }
+                // Nothing else is left behind.
+                let found: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+                assert_eq!(found.len(), contents, "{extractor}: {found:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn get_the_default_mode_inside_a_dir_that_becomes_unsearchable() {
+        let zip = archive(&["locked/new/a.txt"], &[("locked/", Some(0o600))]);
+        for (extractor, extract) in EXTRACTORS {
+            let dest = TempDir::new().unwrap();
+            let expected = default_mode(dest.path());
+            let result = extract(zip.clone(), dest.path());
+
+            let locked = dest.path().join("locked");
+            let locked_mode = mode(&locked);
+            // Only then can this test and the cleanup look inside.
+            set_mode(&locked, 0o700);
+            result.unwrap();
+            assert_eq!(locked_mode, 0o600, "{extractor}");
+            assert_eq!(mode(&locked.join("new")), expected, "{extractor}");
+        }
+    }
+
+    #[test]
+    fn keep_the_mode_of_an_earlier_entry() {
+        let zip = archive(&["dir/a.txt"], &[("dir/", Some(0o750)), ("./dir/", None)]);
+        for (extractor, extract) in EXTRACTORS {
+            if *extractor == "strict stream" {
+                // It rejects two entries with the same path.
+                continue;
+            }
+            let dest = TempDir::new().unwrap();
+            extract(zip.clone(), dest.path()).unwrap();
+            assert_eq!(mode(&dest.path().join("dir")), 0o750, "{extractor}");
+        }
+    }
+
+    #[test]
+    fn stay_private_if_extraction_fails() {
+        let mut zip = archive(&["site/css/a.css", "site/css/b.css"], &[]);
+        // Damage the contents of the second file, which follow its name.
+        let second = b"site/css/b.csssite/css/b.css";
+        let at = zip.windows(second.len()).position(|w| w == second).unwrap();
+        zip[at + second.len() - 1] ^= 1;
+
+        for (extractor, extract) in EXTRACTORS {
+            let dest = TempDir::new().unwrap();
+            extract(zip.clone(), dest.path()).unwrap_err();
+            if *extractor == "strict stream" {
+                assert!(!dest.path().join("site").exists());
+                continue;
+            }
+            for dir in ["site", "site/css"] {
+                let got = mode(&dest.path().join(dir));
+                assert_eq!(got, 0o700, "{extractor}: mode of {dir}");
+            }
+        }
+    }
+
+    #[test]
+    fn do_not_affect_other_dirs() {
+        // `own` and `CASE` are created for the files in them, before their entries give them a
+        // mode. `case` is the same directory as `CASE` if the file system ignores case.
+        let zip = archive(
+            &["own/a.txt", "CASE/b.txt", "old/new/c.txt"],
+            &[
+                ("own/", Some(0o750)),
+                ("case/", Some(0o750)),
+                ("old/", None),
+            ],
+        );
+        for (extractor, extract) in EXTRACTORS {
+            let dest = TempDir::new().unwrap();
+            let old = dest.path().join("old");
+            fs::create_dir(&old).unwrap();
+            set_mode(dest.path(), 0o700);
+            set_mode(&old, 0o700);
+
+            extract(zip.clone(), dest.path()).unwrap();
+            for (dir, expected) in [("", 0o700), ("old", 0o700), ("own", 0o750), ("case", 0o750)] {
+                let got = mode(&dest.path().join(dir));
+                assert_eq!(got, expected, "{extractor}: mode of {dir:?}");
+            }
+        }
+    }
+}
