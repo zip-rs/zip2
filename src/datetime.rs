@@ -359,50 +359,30 @@ impl DateTime {
     }
 
     /// Get the month, where 1 = january and 12 = december
-    ///
-    /// # Warning
-    ///
-    /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn month(&self) -> u8 {
         ((self.datepart() & 0b0000_0001_1110_0000) >> 5) as u8
     }
 
     /// Get the day
-    ///
-    /// # Warning
-    ///
-    /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn day(&self) -> u8 {
         (self.datepart() & 0b0000_0000_0001_1111) as u8
     }
 
     /// Get the hour
-    ///
-    /// # Warning
-    ///
-    /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn hour(&self) -> u8 {
         (self.timepart >> 11) as u8
     }
 
     /// Get the minute
-    ///
-    /// # Warning
-    ///
-    /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn minute(&self) -> u8 {
         ((self.timepart & 0b0000_0111_1110_0000) >> 5) as u8
     }
 
     /// Get the second
-    ///
-    /// # Warning
-    ///
-    /// When read from a zip file, this may not be a reasonable value
     #[must_use]
     pub const fn second(&self) -> u8 {
         ((self.timepart & 0b0000_0000_0001_1111) << 1) as u8
