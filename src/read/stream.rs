@@ -608,9 +608,13 @@ impl<R: Read> ZipStreamReader<R> {
                 if let Some(outpath) = self.resolved_paths.get(metadata.name_raw()) {
                     let key = crate::read::extract::normalized_path_key(outpath);
                     if let Some(mode) = metadata.unix_mode() {
-                        self.default_mode_dirs.remove(outpath)?;
+                        if metadata.is_dir() {
+                            self.default_mode_dirs.remove(&self.outpath, outpath)?;
+                        }
                         self.file_permissions.insert(key, (outpath.clone(), mode));
-                    } else {
+                    } else if !metadata.is_dir() {
+                        // The later file replaced the earlier one. Directories are only created
+                        // once, so they keep the mode of an earlier entry.
                         self.file_permissions.remove(&key);
                     }
                 }
@@ -654,14 +658,17 @@ impl<R: Read> ZipStreamReader<R> {
                 if outpath.starts_with(&*staging) {
                     return Err(invalid!("Entry would be written to the staging directory"));
                 }
-                if fs::symlink_metadata(&from)?.is_dir() {
+                let is_dir = fs::symlink_metadata(&from)?.is_dir();
+                if is_dir {
                     extractor.default_mode_dirs.create(dest, &outpath)?;
                 } else {
                     crate::read::extract::move_staged_file_beneath(dest, staging, &from, &outpath)?;
                 }
                 let old_key = crate::read::extract::normalized_path_key(staged);
                 if let Some((_, mode)) = extractor.file_permissions.remove(&old_key) {
-                    extractor.default_mode_dirs.remove(&outpath)?;
+                    if is_dir {
+                        extractor.default_mode_dirs.remove(dest, &outpath)?;
+                    }
                     let new_key = crate::read::extract::normalized_path_key(&outpath);
                     extractor
                         .file_permissions

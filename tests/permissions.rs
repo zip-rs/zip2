@@ -396,6 +396,20 @@ mod dirs_without_a_mode {
     }
 
     #[test]
+    fn keep_the_mode_of_an_earlier_entry() {
+        let zip = archive(&["dir/a.txt"], &[("dir/", Some(0o750)), ("./dir/", None)]);
+        for (extractor, extract) in EXTRACTORS {
+            if *extractor == "strict stream" {
+                // It rejects two entries with the same path.
+                continue;
+            }
+            let dest = TempDir::new().unwrap();
+            extract(zip.clone(), dest.path()).unwrap();
+            assert_eq!(mode(&dest.path().join("dir")), 0o750, "{extractor}");
+        }
+    }
+
+    #[test]
     fn stay_private_if_extraction_fails() {
         let mut zip = archive(&["site/css/a.css", "site/css/b.css"], &[]);
         // Damage the contents of the second file, which follow its name.
