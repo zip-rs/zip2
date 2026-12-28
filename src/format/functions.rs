@@ -91,6 +91,9 @@ pub(crate) fn get_version_needed(
         CompressionMethod::Lzma => 63,
         #[cfg(feature = "xz")]
         CompressionMethod::Xz => 63,
+        // APPNOTE 4.4.3.2: PPMd files must set version needed to 6.3, like LZMA.
+        #[cfg(feature = "ppmd")]
+        CompressionMethod::Ppmd => 63,
         // APPNOTE doesn't specify a version for Zstandard
         _ => u16::from(DEFAULT_VERSION),
     };
