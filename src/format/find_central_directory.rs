@@ -284,16 +284,33 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             (eocd.may_be_zip64() || locator.end_of_central_directory_offset == cd_end)
                 .then_some((offset, locator))
         });
-        let Some((locator64_offset, locator64)) = zip64_metadata else {
-            // Consistency check: multi-disk archives are not supported
-            if eocd.disk_number != 0
-                || eocd.disk_with_central_directory != 0
-                || eocd.number_of_files_on_this_disk != eocd.number_of_files
-            {
-                parsing_error = Some(invalid!("Multi-disk ZIP files are not supported"));
+        if let Some((offset, locator)) = zip64_metadata {
+            if let Some((eocd64, archive_offset)) = find_zip64(
+                reader,
+                archive_offset,
+                eocd64_cache,
+                offset,
+                locator,
+                &mut parsing_error,
+            )? {
+                return Ok(CentralDirectoryEndInfo {
+                    eocd: (eocd, eocd_offset).into(),
+                    eocd64: Some(eocd64),
+                    archive_offset,
+                });
+            }
+            // Without ZIP64 markers the locator may just be stray bytes.
+            if eocd.may_be_zip64() {
                 continue;
             }
+        }
 
+        if eocd.disk_number != 0
+            || eocd.disk_with_central_directory != 0
+            || eocd.number_of_files_on_this_disk != eocd.number_of_files
+        {
+            parsing_error = Some(invalid!("Multi-disk ZIP files are not supported"));
+        } else {
             // Branch out for zip32
             let cd_offset_from_eocd = u64::from(eocd.central_directory_offset);
 
@@ -364,18 +381,26 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             }
 
             parsing_error = Some(invalid!("No CDFH found"));
-            continue;
-        };
+        }
+    }
 
+    fn find_zip64<R: Read + Seek + ?Sized>(
+        reader: &mut R,
+        archive_offset: ArchiveOffset,
+        eocd64_cache: &mut MagicPositionCache,
+        locator64_offset: u64,
+        locator64: Zip64CentralDirectoryEndLocator,
+        parsing_error: &mut Option<crate::result::ZipError>,
+    ) -> ZipResult<Option<(DataAndPosition<Zip64CentralDirectoryEnd>, u64)>> {
         // Consistency check: the EOCD64 offset must be before EOCD64 Locator offset */
         if locator64.end_of_central_directory_offset >= locator64_offset {
-            parsing_error = Some(invalid!("Invalid EOCD64 Locator CD offset"));
-            continue;
+            *parsing_error = Some(invalid!("Invalid EOCD64 Locator CD offset"));
+            return Ok(None);
         }
 
         if locator64.number_of_disks > 1 {
-            parsing_error = Some(invalid!("Multi-disk ZIP files are not supported"));
-            continue;
+            *parsing_error = Some(invalid!("Multi-disk ZIP files are not supported"));
+            return Ok(None);
         }
 
         // This was hidden inside a function to collect errors in a single place.
@@ -472,13 +497,7 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
                 locator64.disk_with_central_directory,
                 locator64_offset,
             ) {
-                Ok(Some((eocd64, archive_offset))) => {
-                    return Ok(CentralDirectoryEndInfo {
-                        eocd: (eocd, eocd_offset).into(),
-                        eocd64: Some(eocd64),
-                        archive_offset,
-                    });
-                }
+                Ok(Some(result)) => return Ok(Some(result)),
                 Ok(None) => {}
                 Err(e) => {
                     local_error = Some(e);
@@ -486,8 +505,8 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             }
             // Known offset didn't produce valid EOCD64, don't scan further
             if matches!(archive_offset, ArchiveOffset::Known(_)) {
-                parsing_error = local_error.or(Some(invalid!("Could not find EOCD64")));
-                continue;
+                *parsing_error = local_error.or(Some(invalid!("Could not find EOCD64")));
+                return Ok(None);
             }
         }
 
@@ -513,13 +532,7 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
                     locator64.disk_with_central_directory,
                     locator64_offset,
                 ) {
-                    Ok(Some((eocd64, archive_offset))) => {
-                        return Ok(CentralDirectoryEndInfo {
-                            eocd: (eocd, eocd_offset).into(),
-                            eocd64: Some(eocd64),
-                            archive_offset,
-                        });
-                    }
+                    Ok(Some(result)) => return Ok(Some(result)),
                     Ok(None) => {
                         if local_error.is_none() {
                             local_error =
@@ -533,7 +546,8 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             }
         }
 
-        parsing_error = local_error.or(Some(invalid!("Could not find EOCD64")));
+        *parsing_error = local_error.or(Some(invalid!("Could not find EOCD64")));
+        Ok(None)
     }
 
     Err(parsing_error.unwrap_or(invalid!("Could not find EOCD")))
