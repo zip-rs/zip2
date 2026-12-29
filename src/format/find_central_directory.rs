@@ -261,30 +261,29 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             continue;
         }
 
-        let zip64_metadata = if eocd.may_be_zip64() {
-            fn try_read_eocd64_locator(
-                reader: &mut (impl Read + Seek + ?Sized),
-                eocd_offset: u64,
-            ) -> ZipResult<(u64, Zip64CentralDirectoryEndLocator)> {
-                if eocd_offset
-                    < (mem::size_of::<Magic>() + mem::size_of::<Zip64CDELocatorBlock>()) as u64
-                {
-                    return Err(invalid!("EOCD64 Locator does not fit in file"));
-                }
-
-                let locator64_offset = eocd_offset
-                    - (mem::size_of::<Magic>() + mem::size_of::<Zip64CDELocatorBlock>()) as u64;
-
-                reader.seek(SeekFrom::Start(locator64_offset))?;
-                let locator64 = Zip64CentralDirectoryEndLocator::parse(reader);
-                Ok((locator64_offset, locator64?))
+        // Writers can include ZIP64 records even when all values fit in the
+        // ordinary EOCD. In that case the directory abuts the ZIP64 record.
+        const LOCATOR_SIZE: u64 = (MAGIC_LENGTH + size_of::<Zip64CDELocatorBlock>()) as u64;
+        const ZIP64_FOOTER_SIZE: u64 =
+            (Zip64CentralDirectoryEnd::MIN_FULL_SIZE + MAGIC_LENGTH) as u64 + LOCATOR_SIZE;
+        let cd_end =
+            u64::from(eocd.central_directory_offset) + u64::from(eocd.central_directory_size);
+        let zip64_metadata = eocd_offset.checked_sub(LOCATOR_SIZE).and_then(|offset| {
+            // Avoid another read for every EOCD candidate in the search window.
+            if !eocd.may_be_zip64()
+                && (cd_end + ZIP64_FOOTER_SIZE > eocd_offset
+                    || eocd_finder.matches_at(
+                        offset,
+                        &Magic::ZIP64_CENTRAL_DIRECTORY_END_LOCATOR_SIGNATURE.to_le_bytes(),
+                    ) == Some(false))
+            {
+                return None;
             }
-
-            try_read_eocd64_locator(reader, eocd_offset).ok()
-        } else {
-            None
-        };
-
+            reader.seek(SeekFrom::Start(offset)).ok()?;
+            let locator = Zip64CentralDirectoryEndLocator::parse(reader).ok()?;
+            (eocd.may_be_zip64() || locator.end_of_central_directory_offset == cd_end)
+                .then_some((offset, locator))
+        });
         let Some((locator64_offset, locator64)) = zip64_metadata else {
             // Consistency check: multi-disk archives are not supported
             if eocd.disk_number != 0

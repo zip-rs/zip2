@@ -122,6 +122,16 @@ impl<'a, T: FinderDirection<'a, MagicLengthByteArray>> MagicFinder<T> {
         }
     }
 
+    /// Check a signature without another read if it is in the current window.
+    pub(crate) fn matches_at(&self, pos: u64, magic: &MagicLengthByteArray) -> Option<bool> {
+        self.mid_buffer_offset?;
+        if pos.checked_add(magic.len() as u64)? > self.bounds.1 {
+            return None;
+        }
+        let start = usize::try_from(pos.checked_sub(self.cursor)?).ok()?;
+        Some(self.buffer.get(start..)?.get(..magic.len())? == magic)
+    }
+
     /// Find the next magic bytes in the direction specified in the type.
     pub(crate) fn next<R: Read + Seek + ?Sized>(
         &mut self,
