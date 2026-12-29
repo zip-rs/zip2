@@ -223,6 +223,52 @@ impl MagicPositionCache {
     }
 }
 
+fn try_read_eocd64_locator(
+    reader: &mut (impl Read + Seek + ?Sized),
+    eocd_offset: u64,
+) -> ZipResult<(u64, Zip64CentralDirectoryEndLocator)> {
+    if eocd_offset < (mem::size_of::<Magic>() + mem::size_of::<Zip64CDELocatorBlock>()) as u64 {
+        return Err(invalid!("EOCD64 Locator does not fit in file"));
+    }
+
+    let locator64_offset =
+        eocd_offset - (mem::size_of::<Magic>() + mem::size_of::<Zip64CDELocatorBlock>()) as u64;
+
+    reader.seek(SeekFrom::Start(locator64_offset))?;
+    let locator64 = Zip64CentralDirectoryEndLocator::parse(reader);
+    Ok((locator64_offset, locator64?))
+}
+
+/// Where the ZIP64 EOCD record starts, if a ZIP64 EOCD record and its locator sit right before
+/// the EOCD at `eocd_offset`. Writers may add these records even when no EOCD field is saturated,
+/// and then the central directory ends where the ZIP64 EOCD record starts, not at the EOCD.
+fn zip64_records_start<R: Read + Seek + ?Sized>(
+    reader: &mut R,
+    eocd_offset: u64,
+    eocd64_cache: &mut MagicPositionCache,
+) -> ZipResult<Option<u64>> {
+    const LOCATOR_SIG_BYTES: [u8; MAGIC_LENGTH] =
+        Magic::ZIP64_CENTRAL_DIRECTORY_END_LOCATOR_SIGNATURE.to_le_bytes();
+    let locator_length = (MAGIC_LENGTH + mem::size_of::<Zip64CDELocatorBlock>()) as u64;
+    let Some(locator64_offset) = eocd_offset.checked_sub(locator_length) else {
+        return Ok(None);
+    };
+    if !probe_magic_at(reader, locator64_offset, &LOCATOR_SIG_BYTES)? {
+        return Ok(None);
+    }
+    let Ok((locator64_offset, locator64)) = try_read_eocd64_locator(reader, eocd_offset) else {
+        return Ok(None);
+    };
+    // Prepended data can only move the record forward from the offset the locator gives.
+    let candidates = eocd64_cache.eocd64_candidates_ending_at(
+        reader,
+        locator64.end_of_central_directory_offset,
+        locator64_offset,
+        locator64_offset,
+    )?;
+    Ok(candidates.last().copied())
+}
+
 /// Finds the EOCD and possibly the EOCD64 block and determines the archive offset.
 ///
 /// In the best case scenario (no prepended junk), this function will not backtrack
@@ -262,24 +308,6 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
         }
 
         let zip64_metadata = if eocd.may_be_zip64() {
-            fn try_read_eocd64_locator(
-                reader: &mut (impl Read + Seek + ?Sized),
-                eocd_offset: u64,
-            ) -> ZipResult<(u64, Zip64CentralDirectoryEndLocator)> {
-                if eocd_offset
-                    < (mem::size_of::<Magic>() + mem::size_of::<Zip64CDELocatorBlock>()) as u64
-                {
-                    return Err(invalid!("EOCD64 Locator does not fit in file"));
-                }
-
-                let locator64_offset = eocd_offset
-                    - (mem::size_of::<Magic>() + mem::size_of::<Zip64CDELocatorBlock>()) as u64;
-
-                reader.seek(SeekFrom::Start(locator64_offset))?;
-                let locator64 = Zip64CentralDirectoryEndLocator::parse(reader);
-                Ok((locator64_offset, locator64?))
-            }
-
             try_read_eocd64_locator(reader, eocd_offset).ok()
         } else {
             None
@@ -339,12 +367,26 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
                 }
                 _ => {
                     // Prefer the CD start implied by the CD size, as other readers do.
-                    let abutting = eocd_offset
-                        .checked_sub(u64::from(eocd.central_directory_size))
-                        .filter(|&start| start >= cd_offset_from_eocd);
-                    match abutting {
+                    let abutting = |cd_end: u64| {
+                        cd_end
+                            .checked_sub(u64::from(eocd.central_directory_size))
+                            .filter(|&start| start >= cd_offset_from_eocd)
+                    };
+                    match abutting(eocd_offset) {
                         Some(start) if cdfh_cache.contains(reader, start, eocd_offset)? => {
-                            Some(start)
+                            // ZIP64 end records may sit between the CD and the EOCD even when
+                            // no EOCD field is saturated. The CD then ends where they start, and
+                            // the CDFH found here can be a later one in the same CD.
+                            match zip64_records_start(reader, eocd_offset, eocd64_cache)?
+                                .and_then(abutting)
+                            {
+                                Some(start)
+                                    if cdfh_cache.contains(reader, start, eocd_offset)? =>
+                                {
+                                    Some(start)
+                                }
+                                _ => Some(start),
+                            }
                         }
                         // Otherwise use cache to find first CDFH in [cd_offset_from_eocd, eocd_offset)
                         _ => cdfh_cache.first_in_range(reader, cd_offset_from_eocd, eocd_offset)?,
