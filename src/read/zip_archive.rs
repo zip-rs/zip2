@@ -868,6 +868,13 @@ impl<R: Read + Seek> ZipArchive<R> {
             .and_then(move |(file_name_raw, data)| {
                 let seek_reader = match data.compression_method {
                     CompressionMethod::Stored => {
+                        // Unlike `by_index_raw`, this API returns the entry's contents, so it
+                        // must never hand back the encrypted bytes as if they were plaintext.
+                        if data.is_encrypted() || data.aes_settings().is_some() {
+                            return Err(ZipError::UnsupportedArchive(
+                                "Seekable encrypted files are not yet supported",
+                            ));
+                        }
                         ZipFileSeekReader::Raw(data.find_content_seek(reader)?)
                     }
                     _ => {
