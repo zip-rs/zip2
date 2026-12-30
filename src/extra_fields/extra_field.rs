@@ -379,8 +379,7 @@ mod tests {
         let mut ntfs_extra_field = [0; 32];
         ntfs_extra_field[4] = 1;
         ntfs_extra_field[6] = 24;
-        let mut options = FullFileOptions::default();
-        options.name = Some(b"test.txt");
+        let mut options = FullFileOptions::default().name(b"test.txt");
         options.extended_options.extra_fields = vec![CustomExtraField::new(
             false,
             0x000A,
