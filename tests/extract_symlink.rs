@@ -904,3 +904,81 @@ fn test_extraction_destination_under_symlink_succeeds() -> std::io::Result<()> {
 
     Ok(())
 }
+
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn extracting_twice_replaces_symlinks() {
+    use zip::read::SymlinkExtractAction;
+
+    for action in [
+        SymlinkExtractAction::ExtractRecursiveInFolder,
+        SymlinkExtractAction::ExtractInFolder,
+        SymlinkExtractAction::ExtractNoRestrictions,
+    ] {
+        let (_tmp, dest, _outside) = setup();
+        std::fs::create_dir_all(dest.join("versions/1")).unwrap();
+        std::fs::create_dir_all(dest.join("versions/2")).unwrap();
+        std::fs::write(dest.join("versions/1/lib"), "one").unwrap();
+        std::fs::write(dest.join("versions/2/lib"), "two").unwrap();
+
+        for target in ["1", "1", "2"] {
+            archive_with_symlinks(&[
+                ("versions/current", target),
+                ("lib", "versions/current/lib"),
+            ])
+            .extract_with_options(&dest, ExtractOptions::default().symlink_action(action))
+            .unwrap();
+            assert_eq!(
+                std::fs::read_link(dest.join("versions/current")).unwrap(),
+                PathBuf::from(target)
+            );
+        }
+
+        assert_eq!(std::fs::read_to_string(dest.join("lib")).unwrap(), "two");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("versions/1/lib")).unwrap(),
+            "one"
+        );
+    }
+}
+
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn symlink_replaces_existing_file_but_not_directory() {
+    let (_tmp, dest, _outside) = setup();
+    std::fs::write(dest.join("target"), "target").unwrap();
+    std::fs::write(dest.join("file"), "old").unwrap();
+    std::fs::create_dir(dest.join("dir")).unwrap();
+
+    archive_with_symlinks(&[("file", "target")])
+        .extract(&dest)
+        .unwrap();
+    assert!(dest.join("file").is_symlink());
+
+    archive_with_symlinks(&[("dir", "target")])
+        .extract(&dest)
+        .unwrap_err();
+    assert!(!dest.join("dir").is_symlink());
+}
+
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn symlink_does_not_replace_one_created_by_the_same_extraction() {
+    let (_tmp, dest, outside) = setup();
+    std::fs::create_dir_all(dest.join("sub/deep")).unwrap();
+    std::fs::write(outside.join("secret"), "secret").unwrap();
+
+    archive_with_symlinks(&[
+        ("x", "sub/deep"),
+        ("l", "x/../outside/secret"),
+        ("./x", "."),
+    ])
+    .extract(&dest)
+    .unwrap_err();
+
+    assert_eq!(
+        std::fs::read_link(dest.join("x")).unwrap(),
+        PathBuf::from("sub/deep")
+    );
+    assert!(std::fs::read_to_string(dest.join("l")).is_err());
+}
