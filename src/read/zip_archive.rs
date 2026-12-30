@@ -517,12 +517,13 @@ impl<R: Read + Seek> ZipArchive<R> {
 
     /// Read a ZIP archive with a limit on the declared number of central directory entries.
     ///
-    /// The limit is checked before loading the directory's entries. It counts every
-    /// declared record, including directories and entries with duplicate names. A
-    /// limit of zero permits an empty archive.
+    /// During footer discovery, the limit is checked against the selected candidate's
+    /// declared entry count before loading its directory entries or fully validating
+    /// its central directory. The count includes directories and entries with duplicate
+    /// names. A limit of zero permits an empty archive.
     ///
-    /// An over-limit directory returns [`ZipError::EntryCountLimitExceeded`] without
-    /// falling back to an earlier directory.
+    /// If the candidate exceeds the limit, the search stops and returns
+    /// [`ZipError::EntryCountLimitExceeded`].
     ///
     /// ```
     /// use std::io::{Read, Seek};

@@ -433,6 +433,8 @@ fn test_zip64_check_extra_field() {
 #[test]
 fn test_number_of_files() {
     use std::io::Cursor;
+    use zip::read::Config;
+    use zip::result::ZipError;
     use zip::write::SimpleFileOptions;
     let mut archive_buffer = Vec::new();
     let mut archive = zip::ZipWriter::new(Cursor::new(&mut archive_buffer));
@@ -490,6 +492,15 @@ fn test_number_of_files() {
         zip::ZipArchive::new(Cursor::new(&archive_buffer)).expect("Failed to read the archive");
     let correct_count = u16::MAX as usize + 10;
     assert_eq!(reader.len(), correct_count);
+    assert!(matches!(
+        zip::ZipArchive::with_config_and_max_entries(
+            Config::default(),
+            Cursor::new(&archive_buffer),
+            max_u16,
+        ),
+        Err(ZipError::EntryCountLimitExceeded { entries, limit })
+            if entries == correct_count as u64 && limit == max_u16
+    ));
 }
 
 #[test]

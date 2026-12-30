@@ -34,6 +34,27 @@ fn rejects_an_archive_above_the_entry_limit() {
 }
 
 #[test]
+fn stops_at_the_over_limit_archive_in_concatenated_archives() {
+    let first = stored_archive(&["first.txt"], false);
+    let second = stored_archive(&["second.txt", "third.txt"], false);
+    let bytes = [first, second].concat();
+
+    let mut archive =
+        ZipArchive::with_config_and_max_entries(Config::default(), Cursor::new(&bytes), 2).unwrap();
+    assert_eq!(archive.len(), 2);
+    assert!(archive.by_name("second.txt").is_ok());
+    assert!(archive.by_name("third.txt").is_ok());
+
+    assert!(matches!(
+        ZipArchive::with_config_and_max_entries(Config::default(), Cursor::new(&bytes), 1),
+        Err(ZipError::EntryCountLimitExceeded {
+            entries: 2,
+            limit: 1
+        })
+    ));
+}
+
+#[test]
 fn opens_an_archive_at_the_entry_limit() {
     for zip64 in [false, true] {
         let bytes = stored_archive(&["a.txt", "b.txt"], zip64);
