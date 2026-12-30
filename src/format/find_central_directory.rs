@@ -261,6 +261,14 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             continue;
         }
 
+        let multi_disk = eocd.disk_number != 0
+            || eocd.disk_with_central_directory != 0
+            || eocd.number_of_files_on_this_disk != eocd.number_of_files;
+        if !eocd.may_be_zip64() && multi_disk {
+            parsing_error = Some(invalid!("Multi-disk ZIP files are not supported"));
+            continue;
+        }
+
         // Writers can include ZIP64 records even when all values fit in the
         // ordinary EOCD. In that case the directory abuts the ZIP64 record.
         const LOCATOR_SIZE: u64 = (MAGIC_LENGTH + size_of::<Zip64CDELocatorBlock>()) as u64;
@@ -293,6 +301,18 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
                 locator,
                 &mut parsing_error,
             )? {
+                // A complete classic EOCD and its optional ZIP64 record must
+                // describe the same directory.
+                if !eocd.may_be_zip64()
+                    && (u64::from(eocd.central_directory_offset)
+                        != eocd64.data.central_directory_offset
+                        || u64::from(eocd.central_directory_size)
+                            != eocd64.data.central_directory_size
+                        || u64::from(eocd.number_of_files) != eocd64.data.number_of_files)
+                {
+                    parsing_error = Some(invalid!("Invalid EOCD64: inconsistent with EOCD"));
+                    continue;
+                }
                 return Ok(CentralDirectoryEndInfo {
                     eocd: (eocd, eocd_offset).into(),
                     eocd64: Some(eocd64),
@@ -305,10 +325,7 @@ pub(crate) fn find_central_directory_end<R: Read + Seek + ?Sized>(
             }
         }
 
-        if eocd.disk_number != 0
-            || eocd.disk_with_central_directory != 0
-            || eocd.number_of_files_on_this_disk != eocd.number_of_files
-        {
+        if multi_disk {
             parsing_error = Some(invalid!("Multi-disk ZIP files are not supported"));
         } else {
             // Branch out for zip32

@@ -38,15 +38,38 @@ fn zip32_with_stray_zip64_locator() {
     assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "file");
 }
 
-fn check_archive(comment_len: usize, prefix: &[u8]) {
+#[test]
+fn conflicting_entry_counts() {
+    let (mut bytes, eocd) = archive_bytes(0);
+    bytes[eocd + 8..eocd + 12].copy_from_slice(&[1, 0, 1, 0]);
+    assert!(ZipArchive::new(Cursor::new(bytes)).is_err());
+}
+
+#[test]
+fn conflicting_directory_bounds() {
+    let (mut bytes, eocd) = archive_bytes(0);
+    // Skip the first entry in the classic directory, keeping its end unchanged.
+    bytes[eocd + 12] -= 76;
+    bytes[eocd + 16] += 76;
+    assert!(ZipArchive::new(Cursor::new(bytes)).is_err());
+}
+
+#[test]
+fn classic_disk_number_is_checked_before_optional_zip64() {
+    let (mut bytes, eocd) = archive_bytes(0);
+    bytes[eocd + 4] = 1;
+    let err = ZipArchive::new(Cursor::new(bytes)).unwrap_err();
+    assert!(err.to_string().contains("Multi-disk"));
+}
+
+fn archive_bytes(comment_len: usize) -> (Vec<u8>, usize) {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer.set_comment("x".repeat(comment_len)).unwrap();
     writer.set_raw_zip64_extensible_data_sector(Box::default());
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     // The first directory entry spans 46 + 30 bytes, exactly the size of
     // the ZIP64 end record and locator together.
-    let first = "a".repeat(30);
-    writer.start_file(&first, options).unwrap();
+    writer.start_file("a".repeat(30), options).unwrap();
     writer.start_file("second", options).unwrap();
     let mut bytes = writer.finish().unwrap().into_inner();
 
@@ -55,6 +78,12 @@ fn check_archive(comment_len: usize, prefix: &[u8]) {
     let zip64 = eocd - 76;
     bytes.copy_within(zip64 + 40..zip64 + 44, eocd + 12);
 
+    (bytes, eocd)
+}
+
+fn check_archive(comment_len: usize, prefix: &[u8]) {
+    let (mut bytes, _) = archive_bytes(comment_len);
+    let first = "a".repeat(30);
     bytes.splice(..0, prefix.iter().copied());
     let archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
     assert_eq!(archive.offset(), prefix.len() as u64);
