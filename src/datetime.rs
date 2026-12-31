@@ -252,6 +252,16 @@ impl DateTime {
 
     /// Converts an msdos (u16, u16) pair to a `DateTime` object
     ///
+    /// Use [`DateTime::try_from_msdos`] and [`Result::is_ok`] to verify that
+    /// the constructed `DateTime` is valid:
+    ///
+    /// ```
+    /// use zip::DateTime;
+    ///
+    /// let dt = unsafe { DateTime::from_msdos_unchecked(0x4D71, 0x54CF) };
+    /// assert!(DateTime::try_from_msdos(dt.datepart(), dt.timepart()).is_ok());
+    /// ```
+    ///
     /// # Safety
     /// The caller must ensure the date and time are valid.
     #[must_use]
@@ -335,6 +345,9 @@ impl DateTime {
     }
 
     /// Indicates whether this date and time can be written to a zip archive.
+    #[deprecated(
+        note = "use `DateTime::try_from_msdos(dt.datepart(), dt.timepart()).is_ok()` instead"
+    )]
     #[must_use]
     pub fn is_valid(&self) -> bool {
         Self::try_from_msdos(self.datepart(), self.timepart).is_ok()
