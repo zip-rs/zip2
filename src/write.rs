@@ -1308,6 +1308,13 @@ impl<W: Write + Seek> ZipWriter<W> {
                 }
                 continue;
             }
+            // NTFS times also override the DOS date-time.
+            // A field the parser does not read, e.g. with a second tag, is kept as `Custom`.
+            let is_ntfs = matches!(one_extra, ExtraField::Ntfs(_))
+                || matches!(one_extra, ExtraField::Custom(c) if c.header_id == 0x000a);
+            if is_ntfs && !preserve_timestamp {
+                continue;
+            }
             let mut buff = Cursor::new(Vec::new());
             one_extra.write(&mut buff, false)?;
             let buff = buff.into_inner();
