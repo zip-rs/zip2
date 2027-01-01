@@ -343,7 +343,7 @@ impl<'a, R: Read + ?Sized> ZipFile<'a, R> {
         base_path: &Path,
         root_dir: Option<&(Vec<&OsStr>, impl RootDirFilter)>,
     ) -> ZipResult<PathBuf> {
-        safe_prepare_path_from_metadata(&self.file_name_raw, &self.data, base_path, root_dir)
+        safe_prepare_path_from_metadata(&self.file_name_raw, &self.data, base_path, root_dir, true)
     }
 
     /// Get the extra data of the zip header for this file
@@ -506,6 +506,7 @@ pub(crate) fn safe_prepare_path_from_metadata<Filter: RootDirFilter>(
     data: &ZipFileData,
     base_path: &Path,
     root_dir: Option<&(Vec<&OsStr>, Filter)>,
+    create_dirs: bool,
 ) -> ZipResult<PathBuf> {
     let file_name = data.name(file_name_raw)?;
     let components = data
@@ -530,7 +531,7 @@ pub(crate) fn safe_prepare_path_from_metadata<Filter: RootDirFilter>(
         base_path,
         base_path,
         components.iter().copied(),
-        true,
+        create_dirs,
         false,
     )
 }

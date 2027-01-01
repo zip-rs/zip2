@@ -599,6 +599,50 @@ pub(crate) fn make_symlink_impl<T>(
 }
 
 #[cfg(any(windows, unix))]
+fn remove_existing_file_or_symlink(dest: &Path, outpath: &Path) -> std::io::Result<()> {
+    let Some(parent) = outpath.parent() else {
+        return Ok(());
+    };
+    if outpath == dest || !fs_entry_is_file_or_symlink(outpath)? {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let Some(file_name) = outpath.file_name() else {
+            return Ok(());
+        };
+        let dirfd = open_dir_beneath(dest, parent, true)?;
+        let name = cstr(file_name)?;
+        if unsafe { libc::unlinkat(dirfd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let _pinned_ancestors = open_dir_beneath_windows(dest, parent, true)?;
+        prepare_leaf_overwrite_windows(outpath)?;
+        if fs_entry_is_file_or_symlink(outpath)? {
+            std::fs::remove_file(outpath)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn fs_entry_is_file_or_symlink(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() || meta.is_symlink()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(windows, unix))]
 pub(crate) fn make_symlink<T>(
     base: &Path, // canonicalized destination directory
     outpath: &Path,
@@ -2098,6 +2142,37 @@ impl<R: Read + Seek> ZipArchive<R> {
         Ok(())
     }
 
+    #[cfg(any(windows, unix))]
+    fn remove_files_replaced_by_symlinks(
+        &self,
+        directory: &Path,
+        root_dir: Option<&(Vec<&OsStr>, impl RootDirFilter)>,
+        symlink_action: SymlinkExtractAction,
+    ) -> ZipResult<()> {
+        if !matches!(
+            symlink_action,
+            SymlinkExtractAction::ExtractRecursiveInFolder
+                | SymlinkExtractAction::ExtractInFolder
+                | SymlinkExtractAction::ExtractNoRestrictions
+        ) {
+            return Ok(());
+        }
+        for (file_name_raw, data) in &self.shared.files {
+            if data.is_symlink()
+                && let Ok(outpath) = crate::read::zipfile::safe_prepare_path_from_metadata(
+                    file_name_raw,
+                    data,
+                    directory,
+                    root_dir,
+                    false,
+                )
+            {
+                remove_existing_file_or_symlink(directory, &outpath)?;
+            }
+        }
+        Ok(())
+    }
+
     fn extract_internal<P: AsRef<Path>>(
         &mut self,
         directory: P,
@@ -2143,6 +2218,13 @@ impl<R: Read + Seek> ZipArchive<R> {
                     .map(|root_dir| (root_dir, filter))
             })
             .transpose()?;
+
+        #[cfg(any(windows, unix))]
+        self.remove_files_replaced_by_symlinks(
+            directory.as_ref(),
+            root_dir.as_ref(),
+            symlink_action,
+        )?;
 
         let mut files_by_unix_mode = UnixFileModes::default();
         let mut extract_buf = vec![0u8; EXTRACT_BUFFER_SIZE];
@@ -2444,6 +2526,13 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
             })
             .transpose()?;
 
+        #[cfg(any(windows, unix))]
+        self.remove_files_replaced_by_symlinks(
+            directory.as_ref(),
+            root_dir.as_ref(),
+            symlink_action,
+        )?;
+
         let mut files_by_unix_mode = UnixFileModes::default();
         let mut created_dirs = std::collections::HashSet::new();
         let mut regular_files: indexmap::IndexMap<std::path::PathBuf, (std::path::PathBuf, usize)> =
@@ -2461,6 +2550,7 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 data,
                 directory.as_ref(),
                 root_dir.as_ref(),
+                true,
             )?;
 
             if data.is_symlink() {

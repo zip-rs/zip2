@@ -421,3 +421,24 @@ fn par_extract_enforces_header_consistency_like_serial_extract() {
         written
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn test_par_extract_twice_replaces_symlinks() {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("target", options).unwrap();
+    writer.write_all(b"content").unwrap();
+    writer.add_symlink("link", "target", options).unwrap();
+    let mut archive = writer.finish_into_readable().unwrap();
+
+    let dest = TempDir::with_prefix("par_extract_twice").unwrap();
+    archive.par_extract(dest.path()).unwrap();
+    archive.par_extract(dest.path()).unwrap();
+
+    assert!(dest.path().join("link").is_symlink());
+    assert_eq!(
+        fs::read_to_string(dest.path().join("link")).unwrap(),
+        "content"
+    );
+}
