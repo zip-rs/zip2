@@ -678,6 +678,26 @@ impl ZipFileData {
         self.extra_fields.inner = inner.into_boxed_slice();
     }
 
+    /// The name this entry was read with in the central directory, when its Unicode Path extra
+    /// field still renames it to `file_name_raw`.
+    pub(crate) fn stored_central_name<'a>(&'a self, file_name_raw: &[u8]) -> Option<&'a [u8]> {
+        const UNICODE_PATH: u16 = crate::format::extra_fields::ExtraFieldId::UnicodePath.as_u16();
+        let stored = self.overridden_header_name.as_deref()?;
+        let crc = crc32fast::hash(stored);
+        let renames = self.extra_fields.inner.iter().any(|field| match field {
+            ExtraField::UnicodePath(unicode) => {
+                unicode.crc32 == crc && *unicode.content == *file_name_raw
+            }
+            ExtraField::Custom(custom) if custom.header_id == UNICODE_PATH => {
+                custom.data.len() >= 5
+                    && custom.data[1..5] == crc.to_le_bytes()
+                    && custom.data[5..] == *file_name_raw
+            }
+            _ => false,
+        });
+        renames.then_some(stored)
+    }
+
     /// Sets the language encoding flag for this entry written under a new name, which writes its
     /// comment as UTF-8 too.
     pub(crate) fn set_language_encoding_for(&mut self, file_name_raw: &[u8]) {
