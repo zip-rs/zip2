@@ -1156,37 +1156,176 @@ fn test_enforce_header_consistency_blocks_encryption_flag_mismatch() {
     );
 }
 
-#[test]
-fn test_enforce_header_consistency_blocks_last_modified_time_mismatch() {
-    let temp_env = tempdir().unwrap();
-    let dest_dir = temp_env.path();
+/// How an entry is written for the time-mismatch tests.
+#[derive(Clone, Copy)]
+enum Protection {
+    Plain,
+    /// The writer gives a `ZipCrypto` entry a data descriptor, which makes the DOS time
+    /// the password check byte.
+    ZipCrypto,
+    #[cfg(feature = "aes-crypto")]
+    Aes,
+}
 
-    let mut payload = Cursor::new(Vec::new());
-    let mut writer = ZipWriter::new(&mut payload);
+/// Which DOS timestamp field a test changes. A time change flips the hour's low bit and a
+/// date change the year's low bit, so both stay valid timestamps.
+#[derive(Clone, Copy, Debug)]
+enum TimeCopy {
+    LocalTime,
+    LocalDate,
+    CentralTime,
+    CentralDate,
+}
+
+const ALL_TIME_COPIES: [TimeCopy; 4] = [
+    TimeCopy::LocalTime,
+    TimeCopy::LocalDate,
+    TimeCopy::CentralTime,
+    TimeCopy::CentralDate,
+];
+
+const TIME_ENTRY: &str = "timestamped.txt";
+const TIME_PASSWORD: &[u8] = b"pw";
+
+/// One entry, written with `protection`, and the offsets of its two DOS time fields
+/// (local header +10, central header +12; each date follows its time), taken from the
+/// archive's own records.
+fn time_entry(protection: Protection) -> (Vec<u8>, [usize; 2]) {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default();
-
-    writer.start_file("timestamped.txt", options).unwrap();
+    let options = match protection {
+        Protection::Plain => options,
+        Protection::ZipCrypto => {
+            use zip::unstable::write::FileOptionsExt;
+            options.with_deprecated_encryption(TIME_PASSWORD).unwrap()
+        }
+        #[cfg(feature = "aes-crypto")]
+        Protection::Aes => options.with_aes_encryption(zip::AesMode::Aes256, "pw"),
+    };
+    writer.start_file(TIME_ENTRY, options).unwrap();
     writer.write_all(b"DATA").unwrap();
-    writer.finish().unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let (local, central) = {
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let entry = archive.by_index_raw(0).unwrap();
+        (
+            usize::try_from(entry.header_start()).unwrap(),
+            usize::try_from(entry.central_header_start()).unwrap(),
+        )
+    };
+    assert_eq!(&bytes[local..local + 4], b"PK\x03\x04");
+    assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+    (bytes, [local + 10, central + 12])
+}
 
-    let mut archive_bytes = payload.into_inner();
+fn with_changed_time(bytes: &[u8], offsets: [usize; 2], copy: TimeCopy) -> Vec<u8> {
+    let (at, bit) = match copy {
+        TimeCopy::LocalTime => (offsets[0], 0x0800),
+        TimeCopy::LocalDate => (offsets[0] + 2, 0x0200),
+        TimeCopy::CentralTime => (offsets[1], 0x0800),
+        TimeCopy::CentralDate => (offsets[1] + 2, 0x0200),
+    };
+    let mut bytes = bytes.to_vec();
+    let field = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    bytes[at..at + 2].copy_from_slice(&(field ^ bit).to_le_bytes());
+    bytes
+}
 
-    // Locate Central Directory Header ("PK\x01\x02")
-    let cdh = archive_bytes
-        .windows(4)
-        .position(|s| s == b"PK\x01\x02")
-        .expect("CDFH signature must exist");
+/// Reads the entry with the password (when encrypted) and the given consistency setting.
+fn read_time_entry(bytes: &[u8], encrypted: bool, enforce: bool) -> Result<Vec<u8>, ZipError> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let options = zip::read::ZipReadOptions::new()
+        .password(encrypted.then_some(TIME_PASSWORD))
+        .enforce_header_consistency(enforce);
+    let mut file = archive.by_name_with_options(TIME_ENTRY, options)?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(contents)
+}
 
-    // In CDFH, last_mod_time is at offset +12 (2 bytes)
-    // Tamper with last_mod_time in CDFH (used as ZipCrypto password verifier when data descriptor is active)
-    let orig_time = u16::from_le_bytes(archive_bytes[cdh + 12..cdh + 14].try_into().unwrap());
-    archive_bytes[cdh + 12..cdh + 14].copy_from_slice(&(orig_time ^ 0x0800).to_le_bytes());
+fn assert_time_mismatch<T: std::fmt::Debug>(result: Result<T, ZipError>, what: &str) {
+    match result {
+        Err(ZipError::InvalidArchive(message)) => assert!(
+            message.contains("last modified time mismatch"),
+            "{what}: {message}"
+        ),
+        other => panic!("{what}: expected a time mismatch, got {other:?}"),
+    }
+}
 
-    let reader = ZipStreamReader::new(Cursor::new(&archive_bytes)).enforce_header_consistency(true);
-    assert!(reader.extract(dest_dir).is_err());
+fn assert_encrypted_time_mismatch_refused(protection: Protection) {
+    let (clean, offsets) = time_entry(protection);
+    // Control: unchanged, the entry is consistent and decrypts.
+    let mut archive = ZipArchive::new(Cursor::new(&clean)).unwrap();
+    archive.validate_header_consistency().unwrap();
+    assert_eq!(read_time_entry(&clean, true, true).unwrap(), b"DATA");
+    for copy in ALL_TIME_COPIES {
+        let bytes = with_changed_time(&clean, offsets, copy);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert_time_mismatch(
+            archive.validate_header_consistency(),
+            &format!("{copy:?} validate_header_consistency"),
+        );
+        assert_time_mismatch(
+            read_time_entry(&bytes, true, true),
+            &format!("{copy:?} by_name_with_options"),
+        );
+    }
+}
 
-    let mut archive = ZipArchive::new(Cursor::new(&archive_bytes)).unwrap();
-    assert!(archive.validate_header_consistency().is_err());
+#[test]
+fn test_enforce_header_consistency_blocks_zipcrypto_time_mismatch() {
+    let (clean, offsets) = time_entry(Protection::ZipCrypto);
+    assert!(
+        ZipArchive::new(Cursor::new(&clean))
+            .unwrap()
+            .by_index_raw(0)
+            .unwrap()
+            .flags()
+            .is_using_data_descriptor()
+    );
+    // Control: a changed local time or date, and a changed central date, decrypt when the
+    // headers are not compared, so only the consistency check can refuse them. (A changed
+    // central time also changes the password check byte, so that read fails either way.)
+    for copy in [
+        TimeCopy::LocalTime,
+        TimeCopy::LocalDate,
+        TimeCopy::CentralDate,
+    ] {
+        let bytes = with_changed_time(&clean, offsets, copy);
+        assert_eq!(
+            read_time_entry(&bytes, true, false).unwrap(),
+            b"DATA",
+            "{copy:?}"
+        );
+    }
+    assert_encrypted_time_mismatch_refused(Protection::ZipCrypto);
+}
+
+#[cfg(feature = "aes-crypto")]
+#[test]
+fn test_enforce_header_consistency_blocks_aes_time_mismatch() {
+    assert_encrypted_time_mismatch_refused(Protection::Aes);
+}
+
+#[test]
+fn test_enforce_header_consistency_allows_plain_time_mismatch() {
+    // An unencrypted entry's time does not change what is read. Writers in the wild store
+    // different times in the two headers (XLSX files that Excel opens).
+    let (clean, offsets) = time_entry(Protection::Plain);
+    for copy in ALL_TIME_COPIES {
+        let bytes = with_changed_time(&clean, offsets, copy);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        archive.validate_header_consistency().unwrap();
+        assert_eq!(read_time_entry(&bytes, false, true).unwrap(), b"DATA");
+
+        let temp_env = tempdir().unwrap();
+        ZipStreamReader::new(Cursor::new(&bytes))
+            .enforce_header_consistency(true)
+            .extract(temp_env.path())
+            .unwrap();
+        assert_eq!(fs::read(temp_env.path().join(TIME_ENTRY)).unwrap(), b"DATA");
+    }
 }
 
 #[cfg(feature = "aes-crypto")]

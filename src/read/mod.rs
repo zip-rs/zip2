@@ -393,6 +393,9 @@ impl<'a> ZipReadOptions<'a> {
     /// and passing `false` disables consistency enforcement (`None`). Use
     /// [`Self::header_consistency_mode`] to select [`HeaderConsistencyMode::LocalOnly`] or
     /// [`HeaderConsistencyMode::BestAvailable`].
+    ///
+    /// The last-modified time of an unencrypted entry may differ between the two headers,
+    /// because it does not change which bytes are read or where they are written.
     #[must_use]
     pub fn enforce_header_consistency(mut self, enforce: bool) -> Self {
         self.enforce_header_consistency = enforce.then_some(HeaderConsistencyMode::Full);
@@ -602,7 +605,13 @@ impl<T: AsRef<[u8]>> HeaderConsistencyMetadata<T> {
             ));
         }
 
-        if self.last_modified_time != central.last_modified_time {
+        // The time is part of what an encrypted entry is checked against (ZipCrypto with a
+        // data descriptor uses its high byte as the password check), so it must match there. For an
+        // unencrypted entry it does not change which bytes are read or where they are written,
+        // and writers in the wild store different times in the two headers (XLSX files that
+        // Excel opens), so a difference there is accepted. The encryption flag was checked
+        // equal above.
+        if self.is_encrypted && self.last_modified_time != central.last_modified_time {
             return Err(invalid!(
                 "header inconsistency detected: last modified time mismatch for '{}'",
                 String::from_utf8_lossy(self.name.as_ref())
