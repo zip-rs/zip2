@@ -1,4 +1,4 @@
-FROM rust:1.100@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
+FROM rust:1.101@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be
 
 # Match a typical host Linux UID/GID (override in devcontainer.json "build" -> "args" if needed)
 ARG USERNAME=vscode
