@@ -377,7 +377,6 @@ impl<'a, R: Read + ?Sized> ZipFile<'a, R> {
             .external_attributes(self.external_attributes())
             .last_modified_time(
                 self.last_modified()
-                    .filter(DateTime::is_valid)
                     .unwrap_or_else(DateTime::default_for_write),
             );
 

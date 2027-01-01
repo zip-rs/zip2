@@ -412,9 +412,6 @@ impl<'k, 'n, 'a: 'k + 'n> arbitrary::Arbitrary<'a> for FileOptions<'k, 'n, Exten
 
 impl<'k, 'n, T: sealed::FileOptionExtension> FileOptions<'k, 'n, T> {
     pub(crate) fn normalize(&mut self) {
-        if !self.last_modified_time.is_valid() {
-            self.last_modified_time = FileOptions::<T>::default().last_modified_time;
-        }
         // The permissions set by the user
         if let Some(perms) = &mut self.permissions
             && (*perms & !0o777 == 0)
