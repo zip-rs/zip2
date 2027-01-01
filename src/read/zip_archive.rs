@@ -180,12 +180,13 @@ impl<R> ZipArchive<R> {
 
     /// Total size of the files in the archive, if it can be known. Doesn't include directories or
     /// metadata.
+    ///
+    /// The sizes come from the central directory, which has them for entries with a data descriptor
+    /// too, so the result is `None` only when their sum overflows `u128`. Extracting an entry, or
+    /// reading it with [`ZipArchive::by_index`], fails once it produces more than its size there.
     pub fn decompressed_size(&self) -> Option<u128> {
         let mut total = 0u128;
         for file in self.shared.files.values() {
-            if file.is_using_data_descriptor() {
-                return None;
-            }
             total = total.checked_add(u128::from(file.uncompressed_size))?;
         }
         Some(total)

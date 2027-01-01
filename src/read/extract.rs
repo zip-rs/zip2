@@ -159,6 +159,10 @@ impl<F> ExtractOptions<F> {
     }
 
     /// Set the maximum declared uncompressed size accepted for extraction.
+    ///
+    /// The total ([`ZipArchive::decompressed_size`]) is checked before anything is written. An
+    /// entry that turns out to be larger than it declares makes extraction fail, so an archive
+    /// can't get past the limit by declaring sizes that are too small.
     #[must_use]
     pub fn with_size_limit(self, size_limit: u64) -> Self {
         Self {
@@ -1968,6 +1972,10 @@ impl UnixFileModes {
 impl<R: Read + Seek> ZipArchive<R> {
     /// Extract a Zip archive into a directory, overwriting files if they
     /// already exist. Paths are sanitized with [`ZipFile::enclosed_name`](crate::read::ZipFile::enclosed_name).
+    ///
+    /// The size of the extracted files is not limited. To limit it, for example for an archive from
+    /// an untrusted source, use [`ZipArchive::extract_with_options`] with
+    /// [`ExtractOptions::with_size_limit`].
     ///
     /// Symbolic links are only created, and only followed, if their target resolves to a path
     /// inside the destination directory. Paths are resolved one component at a time, and the
