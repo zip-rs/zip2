@@ -167,3 +167,37 @@ fn raw_copy_to_a_stream_writes_a_data_descriptor() {
         })
     );
 }
+
+#[test]
+fn deep_copy_writes_a_data_descriptor() {
+    use std::io::{Cursor, Write};
+    use zip::CompressionMethod;
+    use zip::unstable::format::data_descriptor::{ZipDataDescriptor, ZipDataDescriptorBlock};
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let mut writer = ZipWriter::new_stream(Vec::new());
+    writer
+        .start_file(
+            "file.txt",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    let source = writer.finish().unwrap().into_inner();
+
+    let mut writer = ZipWriter::new_append(Cursor::new(source)).unwrap();
+    writer.deep_copy_file("file.txt", "copy.txt").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let index = archive.index_for_name("copy.txt").unwrap();
+    let data = archive.by_index_with_data_descriptor(index).unwrap();
+    assert_eq!(
+        data.data_descriptor().unwrap(),
+        ZipDataDescriptor::ZipDataDescriptorBlock(ZipDataDescriptorBlock {
+            crc32: u32::from_le_bytes([134, 166, 16, 54]),
+            compressed_size: 5,
+            uncompressed_size: 5,
+        })
+    );
+}
