@@ -660,6 +660,13 @@ pub(crate) struct CentralDirectoryEndInfo {
 }
 
 impl CentralDirectoryEndInfo {
+    pub(crate) fn declared_entry_count(&self) -> u64 {
+        match &self.eocd64 {
+            Some(eocd64) => eocd64.data.number_of_files,
+            None => u64::from(self.eocd.data.number_of_files_on_this_disk),
+        }
+    }
+
     /// Whether the central directory ends exactly where this record (or its ZIP64 record) begins.
     pub(crate) fn central_directory_abuts_end(&self) -> bool {
         let (relative_offset, size, end) = match &self.eocd64 {

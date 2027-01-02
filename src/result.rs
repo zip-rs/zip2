@@ -31,6 +31,14 @@ pub enum ZipError {
     /// Compression method not supported
     CompressionMethodNotSupported(u16),
 
+    /// The central directory declares more entries than the caller permits.
+    EntryCountLimitExceeded {
+        /// Entry count declared in the central directory end record.
+        entries: u64,
+        /// Maximum entry count passed by the caller.
+        limit: usize,
+    },
+
     /// Declared uncompressed size is above the limit passed to
     /// [`ExtractOptions::size_limit`](crate::read::ExtractOptions::with_size_limit).
     DecompressedSizeLimitExceeded {
@@ -74,6 +82,12 @@ impl Clone for ZipError {
             ZipError::CompressionMethodNotSupported(id) => {
                 ZipError::CompressionMethodNotSupported(*id)
             }
+            ZipError::EntryCountLimitExceeded { entries, limit } => {
+                ZipError::EntryCountLimitExceeded {
+                    entries: *entries,
+                    limit: *limit,
+                }
+            }
             ZipError::DecompressedSizeLimitExceeded { size, limit } => {
                 ZipError::DecompressedSizeLimitExceeded {
                     size: *size,
@@ -96,6 +110,12 @@ impl Display for ZipError {
             Self::CompressionMethodNotSupported(id) => {
                 write!(f, "compression method not supported: {id}")
             }
+            Self::EntryCountLimitExceeded { entries, limit } => {
+                write!(
+                    f,
+                    "central directory entry count {entries} exceeds limit {limit}"
+                )
+            }
             Self::DecompressedSizeLimitExceeded { size, limit } => {
                 write!(f, "decompressed size {size} exceeds limit {limit}")
             }
@@ -115,6 +135,7 @@ impl Error for ZipError {
             | Self::FileNotFound
             | Self::InvalidPassword
             | Self::CompressionMethodNotSupported(_)
+            | Self::EntryCountLimitExceeded { .. }
             | Self::DecompressedSizeLimitExceeded { .. }
             | Self::DecompressedSizeUnknown => None,
         }
@@ -131,6 +152,7 @@ impl From<ZipError> for io::Error {
             }
             ZipError::FileNotFound => io::ErrorKind::NotFound,
             ZipError::InvalidPassword
+            | ZipError::EntryCountLimitExceeded { .. }
             | ZipError::DecompressedSizeLimitExceeded { .. }
             | ZipError::DecompressedSizeUnknown => io::ErrorKind::InvalidInput,
         };

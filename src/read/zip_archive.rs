@@ -227,6 +227,7 @@ impl<R: Read + Seek> ZipArchive<R> {
     pub(crate) fn get_metadata(
         config: Config,
         reader: &mut R,
+        max_entries: Option<usize>,
     ) -> ZipResult<ArchiveMetadataBuilder> {
         // End of the probed region, initially set to the end of the file
         let file_len = reader.seek(SeekFrom::End(0))?;
@@ -284,6 +285,14 @@ impl<R: Read + Seek> ZipArchive<R> {
                 return Err(ZipError::UnsupportedArchive(
                     "Support for multi-disk files is not implemented",
                 ));
+            }
+
+            // Check the ZIP64 count before collecting entries, including on 32-bit hosts.
+            if let Some(limit) = max_entries {
+                let entries = cde.declared_entry_count();
+                if entries > limit as u64 {
+                    return Err(ZipError::EntryCountLimitExceeded { entries, limit });
+                }
             }
 
             match Self::read_central_header(&info, config, reader, &mut cd_chains) {
@@ -502,8 +511,39 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// Read a ZIP archive providing a read configuration, collecting the files it contains.
     ///
     /// This uses the central directory record of the ZIP file, and ignores local file headers.
-    pub fn with_config(config: Config, mut reader: R) -> ZipResult<ZipArchive<R>> {
-        let shared = Self::get_metadata(config, &mut reader)?.build();
+    pub fn with_config(config: Config, reader: R) -> ZipResult<ZipArchive<R>> {
+        Self::open(config, reader, None)
+    }
+
+    /// Read a ZIP archive with a limit on the declared number of central directory entries.
+    ///
+    /// During footer discovery, the limit is checked against the selected candidate's
+    /// declared entry count before loading its directory entries or fully validating
+    /// its central directory. The count includes directories and entries with duplicate
+    /// names. A limit of zero permits an empty archive.
+    ///
+    /// If the candidate exceeds the limit, the search stops and returns
+    /// [`ZipError::EntryCountLimitExceeded`].
+    ///
+    /// ```
+    /// use std::io::{Read, Seek};
+    /// use zip::{ZipArchive, read::Config, result::ZipResult};
+    ///
+    /// fn open_zip(reader: impl Read + Seek) -> ZipResult<usize> {
+    ///     let zip = ZipArchive::with_config_and_max_entries(Config::default(), reader, 4096)?;
+    ///     Ok(zip.len())
+    /// }
+    /// ```
+    pub fn with_config_and_max_entries(
+        config: Config,
+        reader: R,
+        max_entries: usize,
+    ) -> ZipResult<ZipArchive<R>> {
+        Self::open(config, reader, Some(max_entries))
+    }
+
+    fn open(config: Config, mut reader: R, max_entries: Option<usize>) -> ZipResult<ZipArchive<R>> {
+        let shared = Self::get_metadata(config, &mut reader, max_entries)?.build();
 
         Ok(ZipArchive {
             reader,
