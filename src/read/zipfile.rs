@@ -10,7 +10,7 @@ use crate::format::data_descriptor::ZipDataDescriptor;
 use crate::format::flags::ZipFileFlags;
 use crate::format::system::System;
 use crate::read::ExtraField;
-use crate::read::extract::RootDirFilter;
+use crate::read::extract::{DefaultModeDirs, RootDirFilter};
 use crate::read::readers::{ZipFileReader, ZipFileSeekReader};
 use crate::result::{ZipError, ZipResult, invalid};
 use crate::types::ZipFileData;
@@ -342,8 +342,9 @@ impl<'a, R: Read + ?Sized> ZipFile<'a, R> {
         &self,
         base_path: &Path,
         root_dir: Option<&(Vec<&OsStr>, impl RootDirFilter)>,
+        dirs: &mut DefaultModeDirs,
     ) -> ZipResult<PathBuf> {
-        safe_prepare_path_from_metadata(&self.file_name_raw, &self.data, base_path, root_dir)
+        safe_prepare_path_from_metadata(&self.file_name_raw, &self.data, base_path, root_dir, dirs)
     }
 
     /// Get the extra data of the zip header for this file
@@ -506,6 +507,7 @@ pub(crate) fn safe_prepare_path_from_metadata<Filter: RootDirFilter>(
     data: &ZipFileData,
     base_path: &Path,
     root_dir: Option<&(Vec<&OsStr>, Filter)>,
+    dirs: &mut DefaultModeDirs,
 ) -> ZipResult<PathBuf> {
     let file_name = data.name(file_name_raw)?;
     let components = data
@@ -530,7 +532,7 @@ pub(crate) fn safe_prepare_path_from_metadata<Filter: RootDirFilter>(
         base_path,
         base_path,
         components.iter().copied(),
-        true,
+        Some(dirs),
         false,
     )
 }

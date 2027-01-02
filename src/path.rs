@@ -10,7 +10,7 @@ use std::{
 use typed_path::{Utf8WindowsComponent, Utf8WindowsPath};
 
 use crate::{
-    read::extract::make_writable_dir_all,
+    read::extract::DefaultModeDirs,
     result::{ZipResult, invalid},
 };
 
@@ -360,15 +360,15 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// outward symlink from being smuggled in as an intermediate component of a target
 /// that only *looks* enclosed.
 ///
-/// `base` is assumed to be canonicalized. When `create_dirs` is set, missing
-/// intermediate directories are created; the last component is left alone.
+/// `base` is assumed to be canonicalized. When `default_mode_dirs` is set, missing
+/// intermediate directories are created and added to it; the last component is left alone.
 ///
 /// Returns an error if resolution would leave `base`.
 pub(crate) fn resolve_enclosed<'a>(
     base: &Path,
     start: &Path,
     components: impl IntoIterator<Item = impl Into<Cow<'a, OsStr>>>,
-    mut create_dirs: bool,
+    mut default_mode_dirs: Option<&mut DefaultModeDirs>,
     follow_leaf_symlink: bool,
 ) -> ZipResult<PathBuf> {
     debug_assert!(start.starts_with(base));
@@ -430,10 +430,9 @@ pub(crate) fn resolve_enclosed<'a>(
             // Nothing to follow here, so keep walking; this is also what allows a
             // symlink whose target does not exist (yet) to be accepted.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if create_dirs && !queue.is_empty() {
-                    make_writable_dir_all(&current, Some(base))?;
-                } else {
-                    missing = true;
+                match default_mode_dirs.as_deref_mut() {
+                    Some(dirs) if !queue.is_empty() => dirs.create(base, &current)?,
+                    _ => missing = true,
                 }
                 continue;
             }
@@ -446,7 +445,7 @@ pub(crate) fn resolve_enclosed<'a>(
 
         if !follow_leaf_symlink && queue.is_empty() && pinned_leaf.is_none() {
             pinned_leaf = Some(current.clone());
-            create_dirs = false;
+            default_mode_dirs = None;
         }
 
         hops += 1;

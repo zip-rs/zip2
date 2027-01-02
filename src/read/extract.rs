@@ -226,6 +226,17 @@ fn open_dir_beneath(
     dir_path: &Path,
     create_and_make_writable: bool,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
+    open_dir_beneath_and_track(dest, dir_path, create_and_make_writable, None)
+}
+
+/// As [`open_dir_beneath`], but also adds every directory that this call creates to `new_dirs`.
+#[cfg(unix)]
+fn open_dir_beneath_and_track(
+    dest: &Path,
+    dir_path: &Path,
+    create_and_make_writable: bool,
+    mut new_dirs: Option<&mut DefaultModeDirs>,
+) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::io::{Error, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::Component;
@@ -241,6 +252,7 @@ fn open_dir_beneath(
     // a symlink chosen by the caller (e.g. /tmp on macOS), whereas no component
     // beneath `dest` may be a symlink.
     let mut dirfd: OwnedFd = std::fs::File::open(dest)?.into();
+    let mut path = dest.to_path_buf();
 
     for comp in rel.components() {
         let comp_os = match comp {
@@ -254,11 +266,14 @@ fn open_dir_beneath(
             }
         };
         let name = cstr(comp_os)?;
+        path.push(comp_os);
+        let mut created = false;
         if create_and_make_writable {
             // Create directories owner-only (0o700) so other local users cannot list
             // or exploit intermediate directories while extraction is in progress.
             let r = unsafe { libc::mkdirat(dirfd.as_raw_fd(), name.as_ptr(), 0o700) };
-            if r != 0 {
+            created = r == 0;
+            if !created {
                 let e = Error::last_os_error();
                 if e.raw_os_error() != Some(libc::EEXIST) {
                     return Err(e);
@@ -337,10 +352,27 @@ fn open_dir_beneath(
                 }
             }
         }
+        if created
+            && let Some(new_dirs) = new_dirs.as_deref_mut()
+            && is_new_dir(&dirfd, &child_fd)?
+        {
+            new_dirs.add(&dirfd, &child_fd, &path)?;
+        }
         dirfd = child_fd;
     }
 
     Ok(dirfd)
+}
+
+/// Whether `dir`, which was opened after `mkdirat` succeeded in `parent`, is the new directory, and
+/// not an older one that another process put in its place. `mkdirat` changed `parent` as well, so
+/// the new one cannot be much older than the last change of `parent`.
+#[cfg(unix)]
+fn is_new_dir(parent: &std::os::fd::OwnedFd, dir: &std::os::fd::OwnedFd) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (parent, dir) = (fd_metadata(parent)?, fd_metadata(dir)?);
+    // Some file systems only store whole seconds, and `parent` may have changed again since then.
+    Ok(parent.ctime().saturating_sub(dir.mtime()) <= 10)
 }
 
 /// Descend from `dest` to `dir_path` component by component on Windows, opening each
@@ -433,19 +465,15 @@ fn open_dir_beneath_windows(
     Ok(handles)
 }
 
-#[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
-// `destination` is used on Unix and Windows to anchor ancestor directory traversal.
-pub(crate) fn make_writable_dir_all<T: AsRef<Path>>(
+#[cfg(not(unix))]
+#[cfg_attr(not(windows), allow(unused_variables))]
+// `destination` is used on Windows to anchor ancestor directory traversal.
+fn make_writable_dir_all<T: AsRef<Path>>(
     outpath: T,
     destination: Option<&Path>,
 ) -> Result<(), ZipError> {
     use std::fs;
     let path = outpath.as_ref();
-    #[cfg(unix)]
-    if let Some(dest) = destination {
-        open_dir_beneath(dest, path, true)?;
-        return Ok(());
-    }
     #[cfg(windows)]
     if let Some(dest) = destination {
         open_dir_beneath_windows(dest, path, true)?;
@@ -459,19 +487,6 @@ pub(crate) fn make_writable_dir_all<T: AsRef<Path>>(
     #[allow(clippy::disallowed_methods)]
     // Fallback when no destination root is supplied or on targets without dirfd/reparse-point APIs.
     fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        // Dirs must be writable until all normal files are extracted
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(invalid!(
-                "Destination directory component cannot be a symbolic link"
-            ));
-        }
-        let perms = fs::Permissions::from_mode(0o700 | meta.permissions().mode());
-        set_permissions_no_follow_symlink(path, perms, None)?;
-    }
     Ok(())
 }
 
@@ -697,7 +712,7 @@ pub(crate) fn make_symlink<T>(
                     base,
                     start,
                     rest.components().map(|c| c.as_os_str()),
-                    false,
+                    None,
                     true,
                 )?),
             };
@@ -725,7 +740,7 @@ pub(crate) fn make_symlink<T>(
             base,
             start,
             rest.components().map(|c| c.as_os_str()),
-            false, // only checking here, so nothing is created
+            None, // only checking here, so nothing is created
             true,
         )?;
         #[cfg(unix)]
@@ -1946,23 +1961,170 @@ impl UnixFileModes {
         self.read_only_map.remove(&normalized_path_key(path));
     }
 
-    #[cfg(unix)]
-    // Child nodes will be sorted later lexicographically, so reversing the order puts them first.
-    pub fn all_perms_with_children_first(
-        self,
-    ) -> impl IntoIterator<Item = (std::path::PathBuf, std::fs::Permissions)> {
-        use std::os::unix::fs::PermissionsExt;
-        self.map
-            .into_iter()
-            .rev()
-            .map(|(p, m)| (p, std::fs::Permissions::from_mode(m)))
-    }
-
     #[cfg(not(unix))]
     // Child nodes will be sorted later lexicographically, so reversing the order puts them first.
     pub fn all_read_only_with_children_first(self) -> impl IntoIterator<Item = std::path::PathBuf> {
         self.read_only_map.into_values().rev()
     }
+}
+
+/// Directories that extraction created with mode `0o700`, and that no entry gives another mode.
+///
+/// They are identified by device and inode number, since another directory may take over a path,
+/// and two paths may name the same directory if the file system ignores case.
+#[derive(Default)]
+pub(crate) struct DefaultModeDirs {
+    #[cfg(unix)]
+    paths: std::collections::HashMap<(u64, u64), std::path::PathBuf>,
+    /// The mode that a new directory gets inside of these directories. New directories inherit it
+    /// from their parent, so it is only looked up once for each parent that existed before.
+    #[cfg(unix)]
+    modes: std::collections::HashMap<(u64, u64), u32>,
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))] // Only Unix has modes to keep track of.
+impl DefaultModeDirs {
+    /// Creates `dir` and its missing parents.
+    pub fn create(&mut self, dest: &Path, dir: &Path) -> ZipResult<()> {
+        #[cfg(unix)]
+        open_dir_beneath_and_track(dest, dir, true, Some(self))?;
+        #[cfg(not(unix))]
+        make_writable_dir_all(dir, Some(dest))?;
+        Ok(())
+    }
+
+    /// Adds `dir`, which was just created in `parent`.
+    #[cfg(unix)]
+    fn add(
+        &mut self,
+        parent: &std::os::fd::OwnedFd,
+        dir: &std::os::fd::OwnedFd,
+        path: &Path,
+    ) -> std::io::Result<()> {
+        let parent = file_id(&fd_metadata(parent)?);
+        let mode = match self.modes.get(&parent) {
+            Some(mode) => *mode,
+            None => default_mode_inside(dir)?,
+        };
+        let id = file_id(&fd_metadata(dir)?);
+        self.modes.insert(parent, mode);
+        self.modes.insert(id, mode);
+        self.paths.insert(id, path.to_path_buf());
+        Ok(())
+    }
+
+    /// Removes `dir`, because its own entry has a mode.
+    pub fn remove(&mut self, dest: &Path, dir: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        match open_dir_beneath(dest, dir, false) {
+            Ok(dirfd) => {
+                self.paths.remove(&file_id(&fd_metadata(&dirfd)?));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+}
+
+/// The final pass: sets the `modes` of the entries, which are sorted by path, and gives the
+/// `default_mode_dirs` the default mode. Children come before their parents, so that a directory
+/// stays private until its contents have their modes, and can still be searched to set them.
+#[cfg(unix)]
+pub(crate) fn set_final_modes(
+    dest: &Path,
+    modes: impl DoubleEndedIterator<Item = (std::path::PathBuf, u32)>,
+    default_mode_dirs: DefaultModeDirs,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let DefaultModeDirs {
+        paths,
+        modes: default_modes,
+    } = default_mode_dirs;
+    let mut dirs: Vec<_> = paths.into_iter().map(|(id, dir)| (dir, id)).collect();
+    dirs.sort_unstable();
+    for (path, mode) in modes.rev() {
+        while let Some((dir, id)) = dirs.pop_if(|(dir, _)| *dir >= path) {
+            set_default_dir_mode(dest, &dir, id, default_modes[&id])?;
+        }
+        let perms = std::fs::Permissions::from_mode(mode);
+        set_permissions_no_follow_symlink(&path, perms, Some(dest))?;
+    }
+    for (dir, id) in dirs.into_iter().rev() {
+        set_default_dir_mode(dest, &dir, id, default_modes[&id])?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn fd_metadata(fd: &std::os::fd::OwnedFd) -> std::io::Result<std::fs::Metadata> {
+    std::fs::File::from(fd.try_clone()?).metadata()
+}
+
+#[cfg(unix)]
+fn check(result: libc::c_int) -> std::io::Result<libc::c_int> {
+    match result {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(result),
+    }
+}
+
+/// Opens the same directory for reading. `dirfd` may be an `O_PATH` descriptor, which cannot be
+/// read and which `fchmod` rejects.
+#[cfg(unix)]
+fn reopen_dir(dirfd: &std::os::fd::OwnedFd) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `dirfd` is open, and the path is NUL-terminated.
+    let fd = check(unsafe { libc::openat(dirfd.as_raw_fd(), c".".as_ptr(), flags) })?;
+    // SAFETY: `fd` was just opened, and nothing else owns it.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// The mode that a new directory gets inside of `dir`, which extraction just created.
+///
+/// It depends on the umask, which can only be read by changing it for all threads, and on what
+/// `dir` inherited (default ACL, set-group-ID). So create a directory there, and look at its mode.
+/// Nobody else can reach it, since `dir` is still private.
+#[cfg(unix)]
+// `libc::mode_t` is `u32` on Linux, and smaller on some other systems.
+#[allow(clippy::useless_conversion)]
+fn default_mode_inside(dir: &std::os::fd::OwnedFd) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+
+    let n = getrandom::u64().map_err(std::io::Error::other)?;
+    let name = cstr(OsStr::new(&format!(".zip-extract-{n:016x}")))?;
+    // SAFETY: `libc::stat` is a plain C struct, for which an all-zero bit pattern is valid.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: Here and below, `dir` is open, `name` is NUL-terminated, and `st` is writable.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) })?;
+    let stat = check(unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, nofollow) });
+    check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) })?;
+    stat?;
+    Ok(u32::from(0o700 | (stat_mode(&st) & 0o7777)))
+}
+
+/// Gives `dir`, which extraction created with mode `0o700`, the `mode` of an ordinary new directory.
+/// Leaves it alone if it is no longer the directory with this `id`.
+#[cfg(unix)]
+fn set_default_dir_mode(dest: &Path, dir: &Path, id: (u64, u64), mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = reopen_dir(&open_dir_beneath(dest, dir, false)?)?;
+    let metadata = dir.metadata()?;
+    // Where all modes are fixed by a mount option, `fchmod` may fail even if it changes nothing.
+    if file_id(&metadata) == id && metadata.permissions().mode() & 0o7777 != mode {
+        dir.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 impl<R: Read + Seek> ZipArchive<R> {
@@ -1984,7 +2146,8 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// Extraction is also not atomic in term of permissions. Permissions are applied after the
     /// extraction (because some folder have stricter permissions when we cannot access it). That
     /// means, for a moment, a file could be created with default permissions (and then changed
-    /// to the correct one). On Unix this only applies to directories and symlinks.
+    /// to the correct one). On Unix this only applies to directories and symlinks. A new directory
+    /// for which the archive has no Unix permissions ends up with the default permissions.
     ///
     /// On Unix and Windows, symbolic links are extracted correctly. On other platforms such as
     /// WebAssembly, symbolic links aren't supported, so they're extracted as normal files
@@ -2147,13 +2310,18 @@ impl<R: Read + Seek> ZipArchive<R> {
         let mut files_by_unix_mode = UnixFileModes::default();
         let mut extract_buf = vec![0u8; EXTRACT_BUFFER_SIZE];
         let mut created_dirs = std::collections::HashSet::new();
+        let mut default_mode_dirs = DefaultModeDirs::default();
 
         for i in 0..self.len() {
             let read_options = crate::read::ZipReadOptions::new()
                 .enforce_header_consistency(enforce_header_consistency);
             let mut file = self.by_index_with_options(i, read_options)?;
 
-            let outpath = file.safe_prepare_path(directory.as_ref(), root_dir.as_ref())?;
+            let outpath = file.safe_prepare_path(
+                directory.as_ref(),
+                root_dir.as_ref(),
+                &mut default_mode_dirs,
+            )?;
 
             if file.is_symlink() {
                 // `file.size()` is the uncompressed size declared in the central
@@ -2241,12 +2409,13 @@ impl<R: Read + Seek> ZipArchive<R> {
                 }
             } else if file.is_dir() {
                 if created_dirs.insert(outpath.clone()) {
-                    make_writable_dir_all(&outpath, Some(directory.as_ref()))?;
+                    default_mode_dirs.create(&directory, &outpath)?;
                 }
                 // Check for real permissions, which we'll set in a second pass.
                 if outpath != directory
                     && let Some(mode) = file.unix_mode()
                 {
+                    default_mode_dirs.remove(&directory, &outpath)?;
                     files_by_unix_mode.add_mode(outpath, mode);
                 }
             } else {
@@ -2296,9 +2465,11 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         // Ensure we update children's permissions before making a parent unwritable.
         #[cfg(unix)]
-        for (path, perms) in files_by_unix_mode.all_perms_with_children_first() {
-            set_permissions_no_follow_symlink(&path, perms, Some(directory.as_ref()))?;
-        }
+        set_final_modes(
+            &directory,
+            files_by_unix_mode.map.into_iter(),
+            default_mode_dirs,
+        )?;
         #[cfg(not(unix))]
         for path in files_by_unix_mode.all_read_only_with_children_first() {
             set_readonly_beneath(directory.as_ref(), &path)?;
@@ -2446,6 +2617,7 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
 
         let mut files_by_unix_mode = UnixFileModes::default();
         let mut created_dirs = std::collections::HashSet::new();
+        let mut default_mode_dirs = DefaultModeDirs::default();
         let mut regular_files: indexmap::IndexMap<std::path::PathBuf, (std::path::PathBuf, usize)> =
             indexmap::IndexMap::new();
 
@@ -2461,6 +2633,7 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 data,
                 directory.as_ref(),
                 root_dir.as_ref(),
+                &mut default_mode_dirs,
             )?;
 
             if data.is_symlink() {
@@ -2550,11 +2723,12 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
                 }
             } else if data.is_dir(file_name_raw) {
                 if created_dirs.insert(outpath.clone()) {
-                    make_writable_dir_all(&outpath, Some(directory.as_ref()))?;
+                    default_mode_dirs.create(&directory, &outpath)?;
                 }
                 if outpath != directory
                     && let Some(mode) = data.unix_mode()
                 {
+                    default_mode_dirs.remove(&directory, &outpath)?;
                     files_by_unix_mode.add_mode(outpath, mode);
                 }
             } else {
@@ -2647,9 +2821,11 @@ impl<R: Read + Seek + Send> ZipArchive<R> {
         }
 
         #[cfg(unix)]
-        for (path, perms) in files_by_unix_mode.all_perms_with_children_first() {
-            set_permissions_no_follow_symlink(&path, perms, Some(directory.as_ref()))?;
-        }
+        set_final_modes(
+            &directory,
+            files_by_unix_mode.map.into_iter(),
+            default_mode_dirs,
+        )?;
         #[cfg(not(unix))]
         for path in files_by_unix_mode.all_read_only_with_children_first() {
             set_readonly_beneath(directory.as_ref(), &path)?;
@@ -3161,6 +3337,80 @@ mod unix_tests {
             canary.exists(),
             "swapped symlink target must never be unlinked"
         );
+    }
+
+    #[test]
+    fn unix_default_mode_dirs_leaves_other_dirs_alone() {
+        let root = tempfile::TempDir::with_prefix("unix_default_mode_dirs").unwrap();
+        let dest = root.path().canonicalize().unwrap();
+        let [existing, other, has_mode, replaced] =
+            ["existing", "other", "has_mode", "replaced"].map(|name| dest.join(name));
+        for dir in [&existing, &other] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut default_mode_dirs = super::DefaultModeDirs::default();
+        for dir in [&existing, &has_mode, &replaced] {
+            default_mode_dirs.create(&dest, dir).unwrap();
+        }
+        default_mode_dirs.remove(&dest, &has_mode).unwrap();
+
+        // Simulate another process that puts its own directory in the same place.
+        std::fs::rename(&replaced, dest.join("moved")).unwrap();
+        std::fs::rename(&other, &replaced).unwrap();
+
+        super::set_final_modes(&dest, std::iter::empty(), default_mode_dirs).unwrap();
+        for dir in [existing, has_mode, replaced] {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o700, "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn unix_default_mode_dirs_tracks_missing_parents() {
+        let root = tempfile::TempDir::with_prefix("unix_default_mode_dirs").unwrap();
+        let dest = root.path().canonicalize().unwrap();
+        let mode =
+            |dir: &std::path::Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+        let reference = dest.join("reference");
+        std::fs::create_dir(&reference).unwrap();
+        let expected = 0o700 | mode(&reference);
+
+        let mut default_mode_dirs = super::DefaultModeDirs::default();
+        let dirs = ["a", "a/b", "a/b/c"].map(|name| dest.join(name));
+        default_mode_dirs.create(&dest, &dirs[2]).unwrap();
+        assert_eq!(default_mode_dirs.paths.len(), 3);
+        for dir in &dirs {
+            assert_eq!(mode(dir), 0o700, "{dir:?}");
+        }
+        // Nothing to forget, so this is not an error.
+        default_mode_dirs
+            .remove(&dest, &dest.join("missing"))
+            .unwrap();
+
+        super::set_final_modes(&dest, std::iter::empty(), default_mode_dirs).unwrap();
+        for dir in &dirs {
+            assert_eq!(mode(dir), expected, "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn unix_is_new_dir_rejects_older_dirs() {
+        let root = tempfile::TempDir::with_prefix("unix_is_new_dir").unwrap();
+        let path = root.path().join("dir");
+        std::fs::create_dir(&path).unwrap();
+        let open = |path| std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
+        let (parent, dir) = (open(root.path()), open(&path));
+        assert!(super::is_new_dir(&parent, &dir).unwrap());
+
+        // Other processes may already use it.
+        std::fs::write(path.join("file"), b"").unwrap();
+        assert!(super::is_new_dir(&parent, &dir).unwrap());
+
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let dir = std::fs::File::from(dir);
+        dir.set_modified(hour_ago).unwrap();
+        assert!(!super::is_new_dir(&parent, &dir.into()).unwrap());
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
