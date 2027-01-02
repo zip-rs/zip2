@@ -189,3 +189,53 @@ fn test_prepared_files_on_threads() {
         assert_eq!(&contents, data);
     }
 }
+
+#[test]
+fn test_prepared_file_respects_options_name() {
+    use std::io::{Cursor, Read, Write};
+    use zip::write::{PreparedZipFile, SimpleFileOptions, ZipFileBuilder};
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let cp437_name = b"caf\x82.txt";
+    let other_raw_name = b"\x93\xfa\x96\xb6.bin";
+
+    let mut builder = ZipFileBuilder::new("placeholder.txt", options.name(cp437_name)).unwrap();
+    builder.write_all(b"cp437 payload").unwrap();
+    let prepared1 = builder.finish().unwrap();
+    assert_eq!(prepared1.file_name_raw(), cp437_name);
+
+    let prepared2 = PreparedZipFile::from_data(
+        "placeholder.txt",
+        options.name(other_raw_name),
+        b"raw payload",
+    )
+    .unwrap();
+    assert_eq!(prepared2.file_name_raw(), other_raw_name);
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.add_prepared_files([prepared1, prepared2]).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    assert_eq!(archive.len(), 2);
+    assert!(archive.by_name("placeholder.txt").is_err());
+
+    {
+        let mut file = archive.get_by_raw_name(cp437_name).unwrap();
+        assert_eq!(file.name_raw(), cp437_name);
+        assert_eq!(file.name().unwrap(), "café.txt");
+        assert_eq!(file.flags().as_u16() & (1 << 11), 0);
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"cp437 payload");
+    }
+    {
+        let mut file = archive.get_by_raw_name(other_raw_name).unwrap();
+        assert_eq!(file.name_raw(), other_raw_name);
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"raw payload");
+    }
+    archive.validate_header_consistency().unwrap();
+}

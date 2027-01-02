@@ -1963,7 +1963,7 @@ impl<W: Write + Seek + Send> ZipWriter<W> {
 
             let _ = par_iter.try_for_each(|(name, options, data)| -> Result<(), ()> {
                 let name_str = name.as_ref();
-                let name_bytes: Box<[u8]> = options.name.unwrap_or(name_str.as_bytes()).into();
+                let raw_name = options.name.unwrap_or(name_str.as_bytes());
 
                 // Fast pre-check: verify uniqueness before starting expensive compression
                 {
@@ -1971,8 +1971,8 @@ impl<W: Write + Seek + Send> ZipWriter<W> {
                         Ok(g) => g,
                         Err(_) => return Err(()),
                     };
-                    if !seen_guard.insert(name_bytes) {
-                        let err = invalid!("Duplicate filename: {:?}", name_str);
+                    if !seen_guard.insert(raw_name.into()) {
+                        let err = invalid!("Duplicate filename: \"{}\"", raw_name.escape_ascii());
                         let _ = tx.send(Err(err));
                         return Err(());
                     }
@@ -2080,7 +2080,7 @@ impl<W: Write + Seek + Send> ZipWriter<W> {
 
             let _ = par_iter.try_for_each(|(name, path, options)| -> Result<(), ()> {
                 let name_str = name.as_ref();
-                let name_bytes: Box<[u8]> = options.name.unwrap_or(name_str.as_bytes()).into();
+                let raw_name = options.name.unwrap_or(name_str.as_bytes());
 
                 // Fast pre-check: verify uniqueness before disk I/O and compression
                 {
@@ -2088,8 +2088,8 @@ impl<W: Write + Seek + Send> ZipWriter<W> {
                         Ok(g) => g,
                         Err(_) => return Err(()),
                     };
-                    if !seen_guard.insert(name_bytes) {
-                        let err = invalid!("Duplicate filename: {:?}", name_str);
+                    if !seen_guard.insert(raw_name.into()) {
+                        let err = invalid!("Duplicate filename: \"{}\"", raw_name.escape_ascii());
                         let _ = tx.send(Err(err));
                         return Err(());
                     }
@@ -2708,6 +2708,9 @@ impl ZipFileBuilder {
     /// Creates a builder that compresses a file's contents using the compression settings from
     /// `options`.
     ///
+    /// If `options` sets a raw file name via [`FileOptions::name`], those bytes take precedence
+    /// over `name`.
+    ///
     /// Fails if `options` requests encryption or an unsupported compression method or level.
     pub fn new<N: AsRef<str>, T: FileOptionExtension>(
         name: N,
@@ -2725,6 +2728,10 @@ impl ZipFileBuilder {
                 validate_extra_fields(extra_fields)?;
             }
         }
+        let file_name: Box<[u8]> = options
+            .name
+            .unwrap_or_else(|| name.as_ref().as_bytes())
+            .into();
         let owned_options = FullFileOptions {
             compression_method: options.compression_method,
             compression_level: options.compression_level,
@@ -2760,7 +2767,7 @@ impl ZipFileBuilder {
         compressor.switch_to(&mut DeflateCache::default(), make_compressor)?;
         Ok(Self {
             compressor,
-            file_name: name.as_ref().as_bytes().into(),
+            file_name,
             options: owned_options,
             hasher: Hasher::new(),
             uncompressed_size: 0,
