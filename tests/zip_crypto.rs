@@ -36,31 +36,6 @@ use std::io::Cursor;
 use zip::result::ZipError;
 
 #[test]
-#[cfg(any(feature = "deflate-flate2", not(feature = "_deflate-any")))]
-fn test_encrypt_and_decrypt_file() -> zip::result::ZipResult<()> {
-    use std::io::{Read, Write};
-    use zip::unstable::write::FileOptionsExt;
-
-    // Buffer size chosen to be comfortably larger than the small test archive; exact value is not
-    // significant as long as it can hold the generated ZIP data.
-    const ARCHIVE_BUFFER_SIZE: usize = 2048;
-
-    let mut buffer = vec![0; ARCHIVE_BUFFER_SIZE];
-    let mut archive = zip::write::ZipWriter::new_stream(Cursor::new(&mut buffer));
-    archive.start_file(
-        "name",
-        zip::write::SimpleFileOptions::default().with_deprecated_encryption(b"password")?,
-    )?;
-    archive.write_all(b"test")?;
-    archive.finish()?;
-    let mut archive = zip::ZipArchive::new(Cursor::new(&mut buffer))?;
-    let mut file = archive.by_index_decrypt(0, b"password").unwrap();
-    let mut decrypted_file = Vec::new();
-    file.read_to_end(&mut decrypted_file)?;
-    assert_eq!(decrypted_file, b"test");
-    Ok(())
-}
-#[test]
 fn test_encrypted_file_operations() {
     use std::io::Read;
 
@@ -153,49 +128,87 @@ fn test_partial_buffer_read_crypto() {
     file.read_to_end(&mut data).unwrap();
 }
 
-#[test]
-#[cfg(any(feature = "deflate-flate2", not(feature = "_deflate-any")))]
-fn test_zip_crypto_header_randomness() -> zip::result::ZipResult<()> {
-    use std::io::{Cursor, Read, Write};
-    use zip::DateTime;
-    use zip::unstable::write::FileOptionsExt;
-    use zip::write::{SimpleFileOptions, ZipWriter};
+#[cfg(all(
+    any(feature = "deflate-flate2", not(feature = "_deflate-any")),
+    not(all(
+        target_arch = "wasm32",
+        any(target_os = "unknown", target_os = "none"),
+        not(feature = "getrandom")
+    ))
+))]
+mod write_tests {
+    use super::*;
 
-    let create_archive = || -> zip::result::ZipResult<Vec<u8>> {
-        let mut buffer = Vec::new();
-        let mut archive = ZipWriter::new(Cursor::new(&mut buffer));
-        let options = SimpleFileOptions::default()
-            .with_deprecated_encryption(b"test_password")?
-            .last_modified_time(DateTime::from_date_and_time(2025, 1, 1, 0, 0, 0).unwrap());
-        archive.start_file("test.txt", options)?;
-        archive.write_all(b"deterministic content for randomness test")?;
+    #[test]
+    fn test_encrypt_and_decrypt_file() -> zip::result::ZipResult<()> {
+        use std::io::{Read, Write};
+        use zip::unstable::write::FileOptionsExt;
+
+        // Buffer size chosen to be comfortably larger than the small test archive; exact value is not
+        // significant as long as it can hold the generated ZIP data.
+        const ARCHIVE_BUFFER_SIZE: usize = 2048;
+        let password = getrandom::u64().expect("password generation").to_le_bytes();
+
+        let mut buffer = vec![0; ARCHIVE_BUFFER_SIZE];
+        let mut archive = zip::write::ZipWriter::new_stream(Cursor::new(&mut buffer));
+        archive.start_file(
+            "name",
+            zip::write::SimpleFileOptions::default().with_deprecated_encryption(&password)?,
+        )?;
+        archive.write_all(b"test")?;
         archive.finish()?;
-        Ok(buffer)
-    };
-
-    let archive1 = create_archive()?;
-    let archive2 = create_archive()?;
-
-    // Both archives must decrypt successfully with the correct password
-    for archive_bytes in [&archive1, &archive2] {
-        let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))?;
-        let mut file = archive.by_index_decrypt(0, b"test_password").unwrap();
-        let mut decrypted = Vec::new();
-        file.read_to_end(&mut decrypted)?;
-        assert_eq!(decrypted, b"deterministic content for randomness test");
+        let mut archive = zip::ZipArchive::new(Cursor::new(&mut buffer))?;
+        let mut file = archive.by_index_decrypt(0, &password).unwrap();
+        let mut decrypted_file = Vec::new();
+        file.read_to_end(&mut decrypted_file)?;
+        assert_eq!(decrypted_file, b"test");
+        Ok(())
     }
 
-    // Verify that the archives differ due to randomized 10-byte ZipCrypto header prefix
-    assert_ne!(archive1, archive2);
+    #[test]
+    fn test_zip_crypto_header_randomness() -> zip::result::ZipResult<()> {
+        use std::io::{Cursor, Read, Write};
+        use zip::DateTime;
+        use zip::unstable::write::FileOptionsExt;
+        use zip::write::{SimpleFileOptions, ZipWriter};
 
-    // Specifically inspect the 10-byte random header prefix in the local file entry:
-    // Local header offset: 30 + filename_len + extra_len
-    let filename_len = u16::from_le_bytes([archive1[26], archive1[27]]) as usize;
-    let extra_len = u16::from_le_bytes([archive1[28], archive1[29]]) as usize;
-    let header_offset = 30 + filename_len + extra_len;
-    let prefix1 = &archive1[header_offset..header_offset + 10];
-    let prefix2 = &archive2[header_offset..header_offset + 10];
-    assert_ne!(prefix1, prefix2);
+        let password = getrandom::u64().expect("password generation").to_le_bytes();
+        let create_archive = || -> zip::result::ZipResult<Vec<u8>> {
+            let mut buffer = Vec::new();
+            let mut archive = ZipWriter::new(Cursor::new(&mut buffer));
+            let options = SimpleFileOptions::default()
+                .with_deprecated_encryption(&password)?
+                .last_modified_time(DateTime::from_date_and_time(2025, 1, 1, 0, 0, 0).unwrap());
+            archive.start_file("test.txt", options)?;
+            archive.write_all(b"deterministic content for randomness test")?;
+            archive.finish()?;
+            Ok(buffer)
+        };
 
-    Ok(())
+        let archive1 = create_archive()?;
+        let archive2 = create_archive()?;
+
+        // Both archives must decrypt successfully with the correct password
+        for archive_bytes in [&archive1, &archive2] {
+            let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))?;
+            let mut file = archive.by_index_decrypt(0, &password).unwrap();
+            let mut decrypted = Vec::new();
+            file.read_to_end(&mut decrypted)?;
+            assert_eq!(decrypted, b"deterministic content for randomness test");
+        }
+
+        // Verify that the archives differ due to randomized 10-byte ZipCrypto header prefix
+        assert_ne!(archive1, archive2);
+
+        // Specifically inspect the 10-byte random header prefix in the local file entry:
+        // Local header offset: 30 + filename_len + extra_len
+        let filename_len = u16::from_le_bytes([archive1[26], archive1[27]]) as usize;
+        let extra_len = u16::from_le_bytes([archive1[28], archive1[29]]) as usize;
+        let header_offset = 30 + filename_len + extra_len;
+        let prefix1 = &archive1[header_offset..header_offset + 10];
+        let prefix2 = &archive2[header_offset..header_offset + 10];
+        assert_ne!(prefix1, prefix2);
+
+        Ok(())
+    }
 }

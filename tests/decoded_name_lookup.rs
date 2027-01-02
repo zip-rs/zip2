@@ -1,3 +1,9 @@
+#![cfg(not(all(
+    target_arch = "wasm32",
+    any(target_os = "unknown", target_os = "none"),
+    not(feature = "getrandom")
+)))]
+
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 
