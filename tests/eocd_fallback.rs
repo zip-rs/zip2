@@ -4,8 +4,10 @@
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
-/// An NTFS extra field this crate rejects and other readers skip.
-const BAD_EXTRA_FIELD: &[u8] = b"\xff\xff\xff\xff\x00";
+/// Truncated NTFS extra field (id 0x000A, declared length 0xFFFF, one payload byte).
+/// A known field cut short still rejects the central directory. An unrecognized id
+/// with this shape is skipped, so it would not keep the last directory from parsing.
+const BAD_EXTRA_FIELD: &[u8] = b"\x0a\x00\xff\xff\x00";
 
 /// Bytes before the archive, as in a self-extractor; its offsets are then relative, not absolute.
 const LEADING_GARBAGE: &[u8] = b"#!/bin/sh\n# self-extractor stub\nexit 0\n";

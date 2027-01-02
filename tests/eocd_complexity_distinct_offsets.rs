@@ -65,10 +65,11 @@ impl Seek for ReadCountingCursor<'_> {
 }
 
 /// One junk byte, `m` headers, then `n` EOCDs, the j-th pointing at header `j % m`. With
-/// `bad_last`, chains fail on a truncated custom extra field in the last header instead of at the
-/// EOCDs.
+/// `bad_last`, chains fail on a truncated NTFS extra field in the last header instead of at the
+/// EOCDs. An unrecognized id is not used: an overlong unrecognized field is skipped.
 fn build(m: usize, n: usize, bad_last: bool) -> Vec<u8> {
-    const BAD_EXTRA_FIELD: &[u8] = b"\xff\xff\xff\xff\x00";
+    // id 0x000A, declared length 0xFFFF, one payload byte.
+    const BAD_EXTRA_FIELD: &[u8] = b"\x0a\x00\xff\xff\x00";
     let mut v = vec![0u8];
     let mut offsets = Vec::with_capacity(m);
     for i in 0..m {
